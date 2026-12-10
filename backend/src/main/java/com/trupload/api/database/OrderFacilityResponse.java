@@ -6,5 +6,6 @@ public record OrderFacilityResponse(
     String sourceFacilityCode,
     String sourceName,
     String destinationId,
-    String division
+    String division,
+    String facIdTag
 ) {}

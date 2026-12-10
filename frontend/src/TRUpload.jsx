@@ -232,7 +232,7 @@ function TRUpload({ username, role, onLogout }) {
                         record.databaseName === group.databaseName
                         && record.routeGroupId.replace(/wave$/i, '') === group.groupId.replace(/wave$/i, ''))
                     return groupResults.length > 0
-                        && groupResults.every((record) => record.status === 'RTR_GENERATED')
+                        && groupResults.every((record) => record.status === 'File Transfered To Mainframe')
                 })
                 .map((group) => group.id))
             setBillingGroups((current) => current.filter((group) => !successfulIds.has(group.id)))
@@ -498,15 +498,30 @@ function TRUpload({ username, role, onLogout }) {
             </div>}
             {isUploadProgressOpen && <div className="upload-progress-backdrop" role="dialog" aria-modal="true" aria-labelledby="upload-progress-title">
                 <section className="upload-progress-modal">
-                    <h2 id="upload-progress-title">Generating RTR files</h2>
-                    <div className="upload-progress-message"><FontAwesomeIcon icon={faSpinner} spin /><span>Applying final checks and generating RTR, Mainframe RTR, and RTE files on the configured server...</span></div>
+                    <h2 id="upload-progress-title">Transferring files to Mainframe</h2>
+                    <div className="upload-progress-message"><FontAwesomeIcon icon={faSpinner} spin /><span>Applying final checks, generating RTR/RTE files, and transferring the Mainframe RTR file...</span></div>
                 </section>
             </div>}
             {isValidationFailureOpen && <div className="upload-success-backdrop" role="dialog" aria-modal="true" aria-labelledby="validation-failure-title">
                 <section className="upload-success-modal">
                     <div className="upload-success-icon" style={{ background: '#b74747' }}><FontAwesomeIcon icon={faTriangleExclamation} /></div>
-                    <h2 id="validation-failure-title">File generation failed</h2>
-                    <p>{uploadResult?.failedCount ?? 0} route record(s) failed validation or file generation and were moved to Failed Upload Records. No billing-route rows were uploaded.</p>
+                    <h2 id="validation-failure-title">
+                        {(uploadResult?.results ?? []).some((record) => record.reasons?.some((reason) => reason.toLowerCase().includes('mainframe ftp transfer failed')))
+                            ? 'Mainframe file transfer failed'
+                            : 'File generation failed'}
+                    </h2>
+                    <p>
+                        {(uploadResult?.results ?? []).some((record) => record.reasons?.some((reason) => reason.toLowerCase().includes('mainframe ftp transfer failed')))
+                            ? `${uploadResult?.failedCount ?? 0} route record(s) could not be transferred. No UploadedBilling records were written and their source route groups were not stamped. Failed records are available below.`
+                            : `${uploadResult?.failedCount ?? 0} route record(s) failed validation or file generation and were moved to Failed Upload Records.`}
+                    </p>
+                    {(uploadResult?.results ?? []).filter((record) => record.status === 'FAILED').length > 0 && <ul className="generated-files">
+                        {uploadResult.results.filter((record) => record.status === 'FAILED').map((record) => (
+                            <li key={`${record.databaseName}-${record.routeGroupId}-${record.routeId}`}>
+                                {record.databaseName} / {record.routeGroupId} / {record.routeId}: {record.reasons?.join(' ') || 'Upload failed.'}
+                            </li>
+                        ))}
+                    </ul>}
                     <div className="action-modal-footer">
                         <button className="modal-secondary-button" type="button" onClick={() => setIsValidationFailureOpen(false)}>Close</button>
                         <button className="modal-primary-button" type="button" onClick={() => { setIsValidationFailureOpen(false); openFailedRecords() }}>View failed records</button>
@@ -516,11 +531,11 @@ function TRUpload({ username, role, onLogout }) {
             {isUploadSuccessOpen && <div className="upload-success-backdrop" role="dialog" aria-modal="true" aria-labelledby="upload-success-title">
                 <section className="upload-success-modal">
                     <div className="upload-success-icon"><FontAwesomeIcon icon={faCheck} /></div>
-                    <h2 id="upload-success-title">File Generation Complete</h2>
+                    <h2 id="upload-success-title">File Transfer Complete</h2>
                     <p>
-                        File generation completed for {uploadResult?.generatedCount ?? 0} route record(s).
+                        The Mainframe file was transferred successfully for {uploadResult?.generatedCount ?? 0} route record(s).
                         {uploadResult?.failedCount ?? 0} failed.
-                        The generated files are listed below. Billing records were not written to the uploaded-billing table.
+                        Successful records were saved to UploadedBilling.
                     </p>
                     {uploadResult?.generatedFiles?.length > 0 && <ul className="generated-files">{uploadResult.generatedFiles.map((filePath) => <li key={filePath}>{filePath}</li>)}</ul>}
                     <div className="action-modal-footer">

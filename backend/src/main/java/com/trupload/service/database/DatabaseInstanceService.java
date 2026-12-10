@@ -368,7 +368,8 @@ public class DatabaseInstanceService {
                      sourceFacility.KeyCode AS SourceFacilityCode,
                      sourceFacility.Facility AS SourceName,
                      orders.DestinationID AS DestinationID,
-                     sourceFacility.Division AS Division
+                     sourceFacility.Division AS Division,
+                     sourceFacility.FACIDTAG AS FacIdTag
                  FROM [%s].[dbo].[Orders] AS orders WITH (NOLOCK)
 
                  LEFT JOIN [TRUpload].[dbo].[Warehouses] AS sourceFacility WITH (NOLOCK)
@@ -401,7 +402,8 @@ public class DatabaseInstanceService {
                         rs.getString("SourceFacilityCode"),
                         rs.getString("SourceName"),
                         rs.getString("DestinationID"),
-                        rs.getString("Division"));
+                        rs.getString("Division"),
+                        rs.getString("FacIdTag"));
 
                 orderFacilitiesMap
                         .computeIfAbsent(routeGroupId, ignored -> new LinkedHashSet<>())

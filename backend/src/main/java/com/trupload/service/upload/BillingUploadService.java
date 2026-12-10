@@ -33,6 +33,8 @@ import jakarta.annotation.PostConstruct;
 public class BillingUploadService {
 
         private static final Pattern SAFE_DATABASE_NAME = Pattern.compile("CSTR[A-Za-z0-9_]*");
+        private static final String MAINFRAME_TRANSFER_SUCCESS_STATUS = "File Transfered To Mainframe";
+        private static final String MAINFRAME_TRANSFER_FAILURE_STATUS = "Mainframe File Transfer Failed";
         private final JdbcTemplate sqlServerJdbcTemplate;
         private final DatabaseInstanceService databaseInstanceService;
         private final RtRGenerationService rtrGenerationService;
@@ -131,7 +133,7 @@ public class BillingUploadService {
                 List<UploadRecordResult> results = new ArrayList<>();
                 LinkedHashSet<String> shuttleWarnings = new LinkedHashSet<>();
                 List<String> generatedFiles = new ArrayList<>();
-                java.util.Map<String, List<String>> mainframeGroupsByFacility = new java.util.LinkedHashMap<>();
+                java.util.Map<String, List<MainframeSuccessContext>> mainframeTransfers = new java.util.LinkedHashMap<>();
 
                 int generatedCount = 0;
                 int failedCount = 0;
@@ -320,6 +322,7 @@ public class BillingUploadService {
                                 }
 
                                 String sourceFacilityCode;
+                                String mainframeEnvironmentPrefix;
                                 try {
                                         // Retrieve the existing billing-group details.
                                         var databaseDetails = databaseInstanceService.findRoutes(databaseName);
@@ -348,6 +351,31 @@ public class BillingUploadService {
                                         }
 
                                         sourceFacilityCode = sourceFacilityCodes.get(0);
+
+                                        List<String> facIdTags = selectedGroup.orderFacilities().stream()
+                                                        .map(facility -> facility.facIdTag())
+                                                        .filter(tag -> tag != null && !tag.isBlank())
+                                                        .map(String::trim)
+                                                        .distinct()
+                                                        .toList();
+
+                                        if (facIdTags.size() != 1) {
+                                                throw new IllegalStateException(
+                                                                "Expected exactly one FACIDTAG for Mainframe RTR generation, "
+                                                                                + "but found "
+                                                                                + facIdTags.size() + ".");
+                                        }
+
+                                        String facIdTag = facIdTags.get(0);
+                                        if ("Prod".equalsIgnoreCase(facIdTag)) {
+                                                mainframeEnvironmentPrefix = "P";
+                                        } else if ("QA".equalsIgnoreCase(facIdTag)) {
+                                                mainframeEnvironmentPrefix = "T";
+                                        } else {
+                                                throw new IllegalStateException(
+                                                                "Unsupported FACIDTAG for Mainframe RTR generation: "
+                                                                                + facIdTag + ".");
+                                        }
 
                                 } catch (RuntimeException mainframeFailure) {
 
@@ -394,10 +422,7 @@ public class BillingUploadService {
                                                         "RTR_GENERATED", List.copyOf(warnings), shuttle));
                                 }
 
-                                String groupStatus = shuttle
-                                                || checks.stream().anyMatch(RouteCheck::dateGapWarning)
-                                                                ? "RTR_GENERATED_WITH_WARNINGS"
-                                                                : "RTR_GENERATED";
+                                String groupStatus = "IN_PROGRESS";
                                 String summaryMessage = rteFilePath == null
                                                 ? "RTR generated at " + outputFilePath
                                                                 + "; queued for Mainframe RTR facility "
@@ -411,7 +436,6 @@ public class BillingUploadService {
                                 sqlServerJdbcTemplate.update("""
                                                 UPDATE [TRUpload].[dbo].[UploadGroupResult]
                                                 SET Status = ?,
-                                                    CompletedAt = SYSUTCDATETIME(),
                                                     RouteCount = ?,
                                                     UploadedRouteCount = 0,
                                                     FailedRouteCount = 0,
@@ -420,23 +444,63 @@ public class BillingUploadService {
                                                 """,
                                                 groupStatus, routes.size(), summaryMessage, groupResultId);
                                 generatedFiles.add(outputFilePath);
-                                mainframeGroupsByFacility
-                                                .computeIfAbsent(sourceFacilityCode, ignored -> new ArrayList<>())
-                                                .add(routeGroupId);
+                                                MainframeSuccessContext transferContext = new MainframeSuccessContext(
+                                                                databaseName,
+                                                                routeGroupId,
+                                                                groupResultId,
+                                                                uploadedBy,
+                                                                shuttle,
+                                                                List.copyOf(checks));
+                                                mainframeTransfers
+                                                .computeIfAbsent(
+                                                                mainframeEnvironmentPrefix + "|" + sourceFacilityCode,
+                                                                ignored -> new ArrayList<>())
+                                                                .add(transferContext);
 
                                 if (rteFilePath != null) {
                                         generatedFiles.add(rteFilePath);
                                 }
-                                generatedCount += routes.size();
-
                                 activeGroupResultId = 0;
                         }
 
-                        for (var entry : mainframeGroupsByFacility.entrySet()) {
-                                String mainframeRtrFilePath = rtrGenerationService.generateMainframeRtrFile(
-                                                entry.getValue(),
-                                                entry.getKey());
+                        for (var entry : mainframeTransfers.entrySet()) {
+                                String[] mainframeKey = entry.getKey().split("\\|", 2);
+                                List<MainframeSuccessContext> transferContexts = entry.getValue();
+                                List<String> routeGroupIds = transferContexts.stream()
+                                                .map(MainframeSuccessContext::routeGroupId)
+                                                .distinct()
+                                                .toList();
+
+                                String mainframeRtrFilePath;
+                                try {
+                                        mainframeRtrFilePath = rtrGenerationService.generateMainframeRtrFile(
+                                                        routeGroupIds,
+                                                        mainframeKey[1],
+                                                        mainframeKey[0]);
+                                } catch (RuntimeException transferFailure) {
+                                        String failureReason = "Mainframe FTP transfer failed: "
+                                                        + safeFailureMessage(transferFailure);
+
+                                        for (MainframeSuccessContext context : transferContexts) {
+                                                failedCount += recordMainframeTransferFailure(
+                                                                context,
+                                                                failureReason,
+                                                                results);
+                                        }
+                                        continue;
+                                }
+
                                 generatedFiles.add(mainframeRtrFilePath);
+                                for (MainframeSuccessContext context : transferContexts) {
+                                        completeMainframeUpload(context);
+                                        generatedCount += context.checks().size();
+                                        updateMainframeResults(
+                                                        results,
+                                                        context,
+                                                        MAINFRAME_TRANSFER_SUCCESS_STATUS,
+                                                        null,
+                                                        true);
+                                }
                         }
                 } catch (RuntimeException unexpectedFailure) {
                         String failureSummary = "Unexpected upload processing error: "
@@ -478,9 +542,7 @@ public class BillingUploadService {
                 String batchStatus;
 
                 if (failedCount == 0) {
-                        batchStatus = warningCount > 0
-                                        ? "RTR_GENERATED_WITH_WARNINGS"
-                                        : "RTR_GENERATED";
+                        batchStatus = MAINFRAME_TRANSFER_SUCCESS_STATUS;
                 } else if (generatedCount > 0) {
                         batchStatus = "PARTIALLY_FAILED";
                 } else {
@@ -491,12 +553,16 @@ public class BillingUploadService {
                                 UPDATE [TRUpload].[dbo].[UploadBatch]
                                 SET Status = ?,
                                     CompletedAt = SYSUTCDATETIME(),
-                                    UploadedCount = 0,
+                                    UploadedCount = ?,
                                     FailedCount = ?,
                                     WarningCount = ?
                                 WHERE UploadBatchId = ?
                                 """,
-                                batchStatus, failedCount, warningCount, batchId);
+                                batchStatus,
+                                generatedCount,
+                                failedCount,
+                                warningCount,
+                                batchId);
 
                 return new UploadResponse(
                                 batchId, generatedCount, failedCount,
@@ -754,12 +820,6 @@ public class BillingUploadService {
                 return routeValidator.nearestGroupDate(routeGroupId, dispatchDate);
         }
 
-        private String withWaveSuffix(String routeGroupId) {
-                return routeGroupId.toLowerCase(Locale.ROOT).endsWith("wave")
-                                ? routeGroupId
-                                : routeGroupId + "wave";
-        }
-
         private int recordGenerationFailure(
                         String databaseName,
                         String routeGroupId,
@@ -809,6 +869,214 @@ public class BillingUploadService {
                 return message == null || message.isBlank()
                                 ? failure.getClass().getSimpleName()
                                 : message;
+        }
+
+        private void completeMainframeUpload(MainframeSuccessContext context) {
+                if (!SAFE_DATABASE_NAME.matcher(context.databaseName()).matches()) {
+                        throw new IllegalArgumentException("Invalid source database name.");
+                }
+
+                String wavedRouteGroupId = withWaveSuffix(context.routeGroupId());
+                boolean warningCount = false;
+
+                for (RouteCheck check : context.checks()) {
+                        RouteRecord route = check.route();
+                        List<String> warnings = new ArrayList<>();
+
+                        if (context.shuttle()) {
+                                warnings.add("Shuttle delivery (warehouse destination).");
+                        }
+                        if (check.dateGapWarning()) {
+                                warnings.add(
+                                                "Dispatch date is more than 3 days after "
+                                                                + "the MMDD date in RouteGroupId.");
+                                warningCount = true;
+                        }
+
+                        boolean weekdayValid = !check.reasons().stream()
+                                        .anyMatch(reason -> reason.contains("weekday")
+                                                        || reason.contains("weekday digit"));
+                        boolean pastDate = route.dispatchDate() != null
+                                        && route.dispatchDate().isBefore(LocalDate.now());
+
+                        sqlServerJdbcTemplate.update("""
+                                        INSERT INTO [TRUpload].[dbo].[UploadedBilling]
+                                            (UploadGroupResultId, DatabaseName, RouteId,
+                                             RouteGroupId, DispatchDate, UploadedBy,
+                                             IsWeekdayValid, IsDuplicate, IsPastDate,
+                                             IsDateGapWarning, IsShuttle, Warnings)
+                                        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                                        """,
+                                        context.groupResultId(),
+                                        context.databaseName(),
+                                        route.routeId(),
+                                        wavedRouteGroupId,
+                                        route.dispatchDate(),
+                                        context.uploadedBy(),
+                                        weekdayValid,
+                                        pastDate,
+                                        check.dateGapWarning(),
+                                        context.shuttle(),
+                                        warnings.isEmpty() ? null : String.join(" ", warnings));
+                }
+
+                String routeSql = String.format("""
+                                UPDATE [%s].[dbo].[Route]
+                                SET GroupID = CONCAT(RTRIM(GroupID), 'wave')
+                                WHERE RTRIM(GroupID) = ?
+                                  AND LOWER(RTRIM(GroupID)) NOT LIKE '%%wave'
+                                """, context.databaseName());
+                sqlServerJdbcTemplate.update(routeSql, context.routeGroupId());
+
+                String routeActivitySql = String.format("""
+                                UPDATE [%s].[dbo].[RouteActivity]
+                                SET RouteGroupID = CONCAT(RTRIM(RouteGroupID), 'wave')
+                                WHERE RTRIM(RouteGroupID) = ?
+                                  AND LOWER(RTRIM(RouteGroupID)) NOT LIKE '%%wave';
+
+                                IF COL_LENGTH(N'[%s].[dbo].[RouteActivity]', N'GroupID') IS NOT NULL
+                                BEGIN
+                                    UPDATE [%s].[dbo].[RouteActivity]
+                                    SET GroupID = CONCAT(RTRIM(GroupID), 'wave')
+                                    WHERE RTRIM(GroupID) = ?
+                                      AND LOWER(RTRIM(GroupID)) NOT LIKE '%%wave';
+                                END
+                                """,
+                                context.databaseName(),
+                                context.databaseName(),
+                                context.databaseName());
+                sqlServerJdbcTemplate.update(
+                                routeActivitySql,
+                                context.routeGroupId(),
+                                context.routeGroupId());
+
+                String scheduledOrderSql = String.format("""
+                                UPDATE [%s].[dbo].[ScheduledOrder]
+                                SET RouteGroupID = CONCAT(RTRIM(RouteGroupID), 'wave')
+                                WHERE RTRIM(RouteGroupID) = ?
+                                  AND LOWER(RTRIM(RouteGroupID)) NOT LIKE '%%wave'
+                                """, context.databaseName());
+                sqlServerJdbcTemplate.update(scheduledOrderSql, context.routeGroupId());
+
+                String groupStatus = MAINFRAME_TRANSFER_SUCCESS_STATUS;
+                String summaryMessage = warningCount
+                                ? "File Transfered To Mainframe; routes uploaded with warnings."
+                                : MAINFRAME_TRANSFER_SUCCESS_STATUS;
+
+                sqlServerJdbcTemplate.update("""
+                                UPDATE [TRUpload].[dbo].[UploadGroupResult]
+                                SET RouteGroupId = ?,
+                                    Status = ?,
+                                    CompletedAt = SYSUTCDATETIME(),
+                                    RouteCount = ?,
+                                    UploadedRouteCount = ?,
+                                    FailedRouteCount = 0,
+                                    SummaryMessage = ?
+                                WHERE UploadGroupResultId = ?
+                                """,
+                                wavedRouteGroupId,
+                                groupStatus,
+                                context.checks().size(),
+                                context.checks().size(),
+                                summaryMessage,
+                                context.groupResultId());
+        }
+
+        private int recordMainframeTransferFailure(
+                        MainframeSuccessContext context,
+                        String failureReason,
+                        List<UploadRecordResult> results) {
+                if (!SAFE_DATABASE_NAME.matcher(context.databaseName()).matches()) {
+                        throw new IllegalArgumentException("Invalid source database name.");
+                }
+
+                for (RouteCheck check : context.checks()) {
+                        RouteRecord route = check.route();
+                        boolean weekdayValid = !check.reasons().stream()
+                                        .anyMatch(reason -> reason.contains("weekday")
+                                                        || reason.contains("weekday digit"));
+                        boolean pastDate = route.dispatchDate() != null
+                                        && route.dispatchDate().isBefore(LocalDate.now());
+
+                        saveFailure(
+                                        context.databaseName(),
+                                        context.routeGroupId(),
+                                        route.routeId(),
+                                        route.dispatchDate(),
+                                        failureReason,
+                                        context.uploadedBy(),
+                                        context.groupResultId(),
+                                        weekdayValid,
+                                        check.duplicate(),
+                                        pastDate,
+                                        check.dateGapWarning(),
+                                        context.shuttle());
+                }
+
+                sqlServerJdbcTemplate.update("""
+                                UPDATE [TRUpload].[dbo].[UploadGroupResult]
+                                SET Status = ?,
+                                    CompletedAt = SYSUTCDATETIME(),
+                                    RouteCount = ?,
+                                    UploadedRouteCount = 0,
+                                    FailedRouteCount = ?,
+                                    SummaryMessage = ?
+                                WHERE UploadGroupResultId = ?
+                                """,
+                                MAINFRAME_TRANSFER_FAILURE_STATUS,
+                                context.checks().size(),
+                                context.checks().size(),
+                                failureReason,
+                                context.groupResultId());
+
+                updateMainframeResults(
+                                results,
+                                context,
+                                "FAILED",
+                                failureReason,
+                                false);
+                return context.checks().size();
+        }
+
+        private void updateMainframeResults(
+                        List<UploadRecordResult> results,
+                        MainframeSuccessContext context,
+                        String status,
+                        String reason,
+                        boolean markRouteGroupUploaded) {
+                String outputRouteGroupId = markRouteGroupUploaded
+                                ? withWaveSuffix(context.routeGroupId())
+                                : context.routeGroupId();
+
+                for (int index = 0; index < results.size(); index++) {
+                        UploadRecordResult result = results.get(index);
+                        if (!result.databaseName().equalsIgnoreCase(context.databaseName())
+                                        || !result.routeGroupId().replaceFirst("(?i)wave$", "")
+                                                        .equalsIgnoreCase(context.routeGroupId())
+                                        || context.checks().stream()
+                                                        .noneMatch(check -> check.route().routeId()
+                                                                        .equalsIgnoreCase(result.routeId()))) {
+                                continue;
+                        }
+
+                        List<String> reasons = reason == null || reason.isBlank()
+                                        ? result.reasons()
+                                        : List.of(reason);
+                        results.set(index, new UploadRecordResult(
+                                        result.databaseName(),
+                                        outputRouteGroupId,
+                                        result.routeId(),
+                                        result.dispatchDate(),
+                                        status,
+                                        reasons,
+                                        result.shuttle()));
+                }
+        }
+
+        private String withWaveSuffix(String routeGroupId) {
+                return routeGroupId.toLowerCase(Locale.ROOT).endsWith("wave")
+                                ? routeGroupId
+                                : routeGroupId + "wave";
         }
 
         private boolean groupExistsInUploadedTable(String databaseName, String routeGroupId) {
@@ -922,5 +1190,14 @@ public class BillingUploadService {
                         List<String> reasons,
                         boolean duplicate,
                         boolean dateGapWarning) {
+        }
+
+        private record MainframeSuccessContext(
+                        String databaseName,
+                        String routeGroupId,
+                        long groupResultId,
+                        String uploadedBy,
+                        boolean shuttle,
+                        List<RouteCheck> checks) {
         }
 }

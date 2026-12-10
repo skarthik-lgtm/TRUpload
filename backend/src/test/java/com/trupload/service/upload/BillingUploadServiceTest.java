@@ -21,6 +21,7 @@ import static org.mockito.Mockito.when;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.Instant;
 import java.util.List;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -36,6 +37,9 @@ import org.springframework.web.server.ResponseStatusException;
 
 import com.trupload.api.upload.UploadRequest;
 import com.trupload.api.upload.UploadSelection;
+import com.trupload.api.database.DatabaseInstanceResponse;
+import com.trupload.api.database.OrderFacilityResponse;
+import com.trupload.api.database.RouteGroupResponse;
 import com.trupload.service.database.DatabaseInstanceService;
 import com.trupload.service.RTR.RtRGenerationService;
 
@@ -60,6 +64,39 @@ class BillingUploadServiceTest {
                                 contains("SELECT CASE WHEN EXISTS"), eq(Integer.class),
                                 any(), any(), any()))
                                 .thenReturn(0);
+                lenient().when(databaseInstanceService.findRoutes("CSTRAB"))
+                                .thenReturn(new DatabaseInstanceResponse(
+                                                "CSTRAB",
+                                                List.of(
+                                                                routeGroup("0101T01"),
+                                                                routeGroup("0102T01")),
+                                                Instant.now()));
+                lenient().when(rtrGenerationService.generateMainframeRtrFile(
+                                anyList(), eq("WL"), eq("P")))
+                                .thenReturn("D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD");
+        }
+
+        private RouteGroupResponse routeGroup(String routeGroupId) {
+                return new RouteGroupResponse(
+                                routeGroupId,
+                                null,
+                                1,
+                                1,
+                                1,
+                                null,
+                                null,
+                                null,
+                                null,
+                                List.of(),
+                                List.of(new OrderFacilityResponse(
+                                                "1",
+                                                "WL",
+                                                "WL",
+                                                "Warehouse WL",
+                                                "2",
+                                                null,
+                                                "Prod")),
+                                List.of());
         }
 
         @Test
@@ -252,7 +289,7 @@ class BillingUploadServiceTest {
 
                 verify(jdbcTemplate).update(
                                 contains("UPDATE [TRUpload].[dbo].[UploadBatch]"),
-                                eq("FAILED"), eq(2), eq(0), any());
+                                eq("FAILED"), eq(0), eq(2), eq(0), any());
         }
 
         @Test
@@ -308,7 +345,7 @@ class BillingUploadServiceTest {
 
                 verify(jdbcTemplate).update(
                                 contains("UPDATE [TRUpload].[dbo].[UploadBatch]"),
-                                eq("FAILED"), eq(2), eq(0), any());
+                                eq("FAILED"), eq(0), eq(2), eq(0), any());
         }
 
         @Test
@@ -342,18 +379,88 @@ class BillingUploadServiceTest {
                 assertEquals(1, response.failedCount());
                 assertEquals(2, response.results().size());
                 assertEquals("FAILED", response.results().get(0).status());
-                assertEquals("RTR_GENERATED", response.results().get(1).status());
-                assertEquals("0102T01", response.results().get(1).routeGroupId());
-                assertEquals(List.of("D:\\RTE\\0102T01.rtr"), response.generatedFiles());
+                assertEquals("File Transfered To Mainframe", response.results().get(1).status());
+                assertEquals("0102T01wave", response.results().get(1).routeGroupId());
+                assertEquals(List.of(
+                                "D:\\RTE\\0102T01.rtr",
+                                "D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD"),
+                                response.generatedFiles());
 
                 verify(jdbcTemplate).update(contains("UPDATE [TRUpload].[dbo].[UploadBatch]"),
-                                eq("PARTIALLY_FAILED"), eq(1), any(), any());
+                                eq("PARTIALLY_FAILED"), eq(1), eq(1), any(), any());
                 verify(rtrGenerationService).generate("CSTRAB", "0102T01", "admin@example.com");
+                verify(jdbcTemplate).update(
+                                contains("INSERT INTO [TRUpload].[dbo].[UploadedBilling]"),
+                                any(), any(), any(), any(), any(), any(),
+                                any(), any(), any(), any(), any());
+                verify(jdbcTemplate).update(
+                                contains("SET GroupID = CONCAT"),
+                                any(), eq("0102T01"));
+                verify(jdbcTemplate).update(
+                                contains("[dbo].[RouteActivity]"),
+                                eq("0102T01"), eq("0102T01"));
+                verify(jdbcTemplate).update(
+                                contains("SET RouteGroupId = ?"),
+                                eq("0102T01wave"),
+                                eq("File Transfered To Mainframe"),
+                                eq(1),
+                                eq(1),
+                                any(),
+                                eq(202L));
+        }
+
+        @Test
+        void recordsMainframeTransferFailureWithoutStampingSourceTables() {
+                when(jdbcTemplate.queryForObject(contains("OUTPUT INSERTED.UploadGroupResultId"), eq(Long.class),
+                                any(), any(), any()))
+                                .thenReturn(203L);
+                when(jdbcTemplate.queryForObject(contains("SELECT COUNT(*)"), eq(Integer.class),
+                                any(), any(), any(), any(), any()))
+                                .thenReturn(0);
+                doAnswer(invocation -> List.of(new BillingUploadService.RouteRecord(
+                                "212346",
+                                LocalDate.of(2024, 1, 2))))
+                                .when(jdbcTemplate).query(
+                                                anyString(),
+                                                ArgumentMatchers.<RowMapper<BillingUploadService.RouteRecord>>any(),
+                                                ArgumentMatchers.<Object[]>any());
+                when(rtrGenerationService.generate("CSTRAB", "0102T01", "admin@example.com"))
+                                .thenReturn("D:\\RTE\\0102T01.rtr");
+                when(rtrGenerationService.generateMainframeRtrFile(
+                                anyList(), eq("WL"), eq("P")))
+                                .thenThrow(new IllegalStateException("FTP server returned 550."));
+
+                var response = service.upload(
+                                new UploadRequest(List.of(
+                                                new UploadSelection("CSTRAB", "0102T01"))),
+                                "admin@example.com",
+                                "ADMIN");
+
+                assertEquals(0, response.generatedCount());
+                assertEquals(1, response.failedCount());
+                assertEquals("FAILED", response.results().get(0).status());
+                assertTrue(response.results().get(0).reasons().get(0)
+                                .contains("Mainframe FTP transfer failed"));
+                assertEquals(List.of("D:\\RTE\\0102T01.rtr"), response.generatedFiles());
+
+                verify(jdbcTemplate).update(
+                                contains("INSERT INTO [TRUpload].[dbo].[UploadFailedBilling]"),
+                                any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+                verify(jdbcTemplate).update(
+                                contains("SET Status = ?"),
+                                eq("Mainframe File Transfer Failed"),
+                                eq(1),
+                                eq(1),
+                                contains("FTP server returned 550."),
+                                eq(203L));
                 verify(jdbcTemplate, never()).update(
                                 contains("INSERT INTO [TRUpload].[dbo].[UploadedBilling]"),
                                 ArgumentMatchers.<Object[]>any());
                 verify(jdbcTemplate, never()).update(
                                 contains("SET GroupID = CONCAT"),
+                                ArgumentMatchers.<Object[]>any());
+                verify(jdbcTemplate, never()).update(
+                                contains("SET RouteGroupID = CONCAT"),
                                 ArgumentMatchers.<Object[]>any());
         }
 

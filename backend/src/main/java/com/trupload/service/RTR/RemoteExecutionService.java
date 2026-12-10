@@ -42,7 +42,6 @@ public class RemoteExecutionService {
     private static final String FILE_SIZE_MARKER = "__RTR_FILE_SIZE__=";
     private static final String FILE_LAST_WRITE_MARKER = "__RTR_FILE_LAST_WRITE__=";
     private static final String TOOL_OUTPUT_MARKER = "__RTR_TOOL_OUTPUT_B64__=";
-
     // ============================================================
     // RTE MARKERS
     // ============================================================
@@ -181,90 +180,139 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
 
         $remoteScript = {
             param(
-                [string] $SourceFilePaths,
-                [string] $DestinationFilePath
-            )
+                    [string] $SourceFilePaths,
+                    [string] $DestinationFilePath,
+                    [string] $MainframeFtpHost,
+                    [string] $MainframeFtpUsername,
+                    [string] $MainframeFtpPassword,
+                    [int] $MainframeFtpLrecl,
+                    [string] $MainframeFtpRecfm,
+                    [int] $MainframeFtpBlockSize
+                )
 
-            $ErrorActionPreference = 'Stop'
+                $ErrorActionPreference = 'Stop'
 
-            $sourceList = @($SourceFilePaths -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
-            if ($sourceList.Count -eq 0) {
-                throw 'No source RTR files were provided for Mainframe RTR generation.'
-            }
-
-            foreach ($sourceFilePath in $sourceList) {
-                if (-not (Test-Path -LiteralPath $sourceFilePath -PathType Leaf)) {
-                    throw ('Original RTR file was not found: ' + $sourceFilePath)
+                $sourceList = @($SourceFilePaths -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+                if ($sourceList.Count -eq 0) {
+                    throw 'No source RTR files were provided for Mainframe RTR generation.'
                 }
-            }
 
-            $destinationDirectory = Split-Path -Parent $DestinationFilePath
-
-            if (-not (Test-Path -LiteralPath $destinationDirectory -PathType Container)) {
-                New-Item -ItemType Directory -Path $destinationDirectory -Force | Out-Null
-            }
-
-            $outStream = [System.IO.File]::Open(
-                $DestinationFilePath,
-                [System.IO.FileMode]::Create,
-                [System.IO.FileAccess]::Write,
-                [System.IO.FileShare]::None
-            )
-            try {
                 foreach ($sourceFilePath in $sourceList) {
-                    $bytes = [System.IO.File]::ReadAllBytes($sourceFilePath)
-                    if ($bytes.Length -gt 0) {
-                        $outStream.Write($bytes, 0, $bytes.Length)
+                    if (-not (Test-Path -LiteralPath $sourceFilePath -PathType Leaf)) {
+                        throw ('Original RTR file was not found: ' + $sourceFilePath)
                     }
                 }
-            } finally {
-                $outStream.Dispose()
+
+                $destinationDirectory = Split-Path -Parent $DestinationFilePath
+
+                if (-not (Test-Path -LiteralPath $destinationDirectory -PathType Container)) {
+                    New-Item -ItemType Directory -Path $destinationDirectory -Force | Out-Null
+                }
+
+                $outStream = [System.IO.File]::Open(
+                    $DestinationFilePath,
+                    [System.IO.FileMode]::Create,
+                    [System.IO.FileAccess]::Write,
+                    [System.IO.FileShare]::None
+                )
+                try {
+                    foreach ($sourceFilePath in $sourceList) {
+                        $bytes = [System.IO.File]::ReadAllBytes($sourceFilePath)
+                        if ($bytes.Length -gt 0) {
+                            $outStream.Write($bytes, 0, $bytes.Length)
+                        }
+                    }
+                } finally {
+                    $outStream.Dispose()
+                }
+
+                if (-not (Test-Path -LiteralPath $DestinationFilePath -PathType Leaf)) {
+                    throw 'Additional RTR file was not created.'
+                }
+
+                $file = Get-Item -LiteralPath $DestinationFilePath
+                $remoteDatasetName = $file.Name
+                $ftpScriptPath = Join-Path $env:TEMP ('trupload_mainframe_rtr_' + [Guid]::NewGuid().ToString('N') + '.txt')
+
+                $ftpScriptLines = @(
+                    ('open ' + $MainframeFtpHost),
+                    ('user ' + $MainframeFtpUsername + ' ' + $MainframeFtpPassword),
+                    'binary',
+                    ('quote site lrecl=' + $MainframeFtpLrecl + ' recfm=' + $MainframeFtpRecfm + ' blksize=' + $MainframeFtpBlockSize),
+                    ("put `"" + $DestinationFilePath + "`" '" + $remoteDatasetName + "'"),
+                    'bye'
+                )
+
+                try {
+                    [System.IO.File]::WriteAllLines(
+                        $ftpScriptPath,
+                        $ftpScriptLines,
+                        [System.Text.Encoding]::ASCII)
+
+                    $ftpExecutable = Join-Path $env:SystemRoot 'System32\ftp.exe'
+                    if (-not (Test-Path -LiteralPath $ftpExecutable -PathType Leaf)) {
+                        throw 'Windows FTP client was not found: ' + $ftpExecutable
+                    }
+
+                    $ftpOutput = @(& $ftpExecutable -i -s:$ftpScriptPath 2>&1)
+                    $ftpExitCode = $LASTEXITCODE
+                    $ftpOutputText = (($ftpOutput | ForEach-Object { $_.ToString() }) -join "`n")
+                    $transferSucceeded = $ftpOutputText -match '(?im)^226(?:\s|$)'
+                    $transferFailed = $ftpOutputText -match '(?i)(530\s|not connected|login failed|access denied|no such file|failed|refused)'
+
+                    if ($ftpExitCode -ne 0 -or -not $transferSucceeded -or $transferFailed) {
+                        throw ('Mainframe FTP transfer failed. FTP output: ' + $ftpOutputText)
+                    }
+                } finally {
+                    Remove-Item -LiteralPath $ftpScriptPath -Force -ErrorAction SilentlyContinue
+                }
+
+                Write-Output ('__RTR_COPY_SOURCE__=' + $SourceFilePaths)
+                Write-Output ('__RTR_COPY_DESTINATION__=' + $DestinationFilePath)
+                Write-Output ('__RTR_COPY_SIZE__=' + $file.Length)
+                Write-Output ('__RTR_FTP_SUCCESS__=true')
+                Write-Output ('__RTR_FTP_DATASET__=' + $remoteDatasetName)
             }
 
-            if (-not (Test-Path -LiteralPath $DestinationFilePath -PathType Leaf)) {
-                throw 'Additional RTR file was not created.'
+            $timeoutMilliseconds = [int]$env:RTR_CONNECTION_TIMEOUT_SECONDS * 1000
+
+            $sessionOption = New-PSSessionOption `
+                -OpenTimeout $timeoutMilliseconds `
+                -OperationTimeout $timeoutMilliseconds
+
+            $invokeParameters = @{
+                ComputerName = $env:RTR_REMOTE_SERVER
+                ScriptBlock = $remoteScript
+                ArgumentList = @(
+                    $env:RTR_COPY_SOURCE_PATH,
+                    $env:RTR_COPY_DESTINATION_PATH,
+                    $env:RTR_MAINFRAME_FTP_HOST,
+                    $env:RTR_MAINFRAME_FTP_USERNAME,
+                    $env:RTR_MAINFRAME_FTP_PASSWORD,
+                    [int]$env:RTR_MAINFRAME_FTP_LRECL,
+                    $env:RTR_MAINFRAME_FTP_RECFM,
+                    [int]$env:RTR_MAINFRAME_FTP_BLOCK_SIZE
+                )
+                SessionOption = $sessionOption
+                ErrorAction = 'Stop'
             }
 
-            $file = Get-Item -LiteralPath $DestinationFilePath
+            if (-not [string]::IsNullOrWhiteSpace($env:RTR_REMOTE_USERNAME)) {
+                $securePassword = ConvertTo-SecureString `
+                    $env:RTR_REMOTE_PASSWORD -AsPlainText -Force
 
-            Write-Output ('__RTR_COPY_SOURCE__=' + $SourceFilePaths)
-            Write-Output ('__RTR_COPY_DESTINATION__=' + $DestinationFilePath)
-            Write-Output ('__RTR_COPY_SIZE__=' + $file.Length)
-        }
+                $invokeParameters.Credential = [System.Management.Automation.PSCredential]::new(
+                    $env:RTR_REMOTE_USERNAME,
+                    $securePassword)
+            }
 
-        $timeoutMilliseconds = [int]$env:RTR_CONNECTION_TIMEOUT_SECONDS * 1000
-
-        $sessionOption = New-PSSessionOption `
-            -OpenTimeout $timeoutMilliseconds `
-            -OperationTimeout $timeoutMilliseconds
-
-        $invokeParameters = @{
-            ComputerName = $env:RTR_REMOTE_SERVER
-            ScriptBlock = $remoteScript
-            ArgumentList = @(
-                $env:RTR_COPY_SOURCE_PATH,
-                $env:RTR_COPY_DESTINATION_PATH
-            )
-            SessionOption = $sessionOption
-            ErrorAction = 'Stop'
-        }
-
-        if (-not [string]::IsNullOrWhiteSpace($env:RTR_REMOTE_USERNAME)) {
-            $securePassword = ConvertTo-SecureString `
-                $env:RTR_REMOTE_PASSWORD -AsPlainText -Force
-
-            $invokeParameters.Credential = [System.Management.Automation.PSCredential]::new(
-                $env:RTR_REMOTE_USERNAME,
-                $securePassword)
-        }
-
-        try {
-            Invoke-Command @invokeParameters
-        } catch {
-            [Console]::Error.WriteLine($_.ToString())
-            exit 1
-        }
-        """;
+            try {
+                Invoke-Command @invokeParameters
+            } catch {
+                [Console]::Error.WriteLine($_.ToString())
+                exit 1
+            }
+            """;
 
     // ============================================================
     // NEW RTE POWERSHELL SCRIPT
@@ -718,142 +766,177 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
     }
 
     // ============================================================
-    // NEW RTE GENERATION METHOD
+    // MAINFRAME RTR GENERATION METHOD
     // ============================================================
-    
 
-    //  generate RTR mainframe file (combines one or more source RTR files)
-   public String GenerateMainframeRtrFile(
-        RtrProperties properties,
-        String sourceFilePath,
-        String destinationFilePath) {
-    return GenerateMainframeRtrFile(
-            properties,
-            java.util.List.of(sourceFilePath),
-            destinationFilePath);
-   }
-
-   public String GenerateMainframeRtrFile(
-        RtrProperties properties,
-        java.util.List<String> sourceFilePaths,
-        String destinationFilePath) {
-
-    if (sourceFilePaths == null || sourceFilePaths.isEmpty()) {
-        throw new IllegalArgumentException(
-                "At least one source RTR file path is required for Mainframe RTR generation.");
+    // Generate a combined RTR file and upload it to the mainframe.
+    public String GenerateMainframeRtrFile(
+            RtrProperties properties,
+            String sourceFilePath,
+            String destinationFilePath) {
+        return GenerateMainframeRtrFile(
+                properties,
+                java.util.List.of(sourceFilePath),
+                destinationFilePath);
     }
 
-    String joinedSourcePaths = String.join(";", sourceFilePaths);
+    public String GenerateMainframeRtrFile(
+            RtrProperties properties,
+            java.util.List<String> sourceFilePaths,
+            String destinationFilePath) {
 
-    Process process = null;
+        if (properties.getMainframeFtpHost() == null
+                || properties.getMainframeFtpHost().isBlank()
+                || properties.getMainframeFtpUsername() == null
+                || properties.getMainframeFtpUsername().isBlank()
+                || properties.getMainframeFtpPassword() == null
+                || properties.getMainframeFtpPassword().isBlank()) {
+            throw new IllegalStateException(
+                    "Mainframe FTP host, username, and password must be configured.");
+        }
 
-    try {
-        ProcessBuilder processBuilder = new ProcessBuilder(
-                properties.getPowerShellExecutable(),
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy", "Bypass",
-                "-EncodedCommand",
-                encodePowerShell(RTR_COPY_POWERSHELL_SCRIPT)
-        );
+        if (properties.getMainframeFtpLrecl() <= 0
+                || properties.getMainframeFtpBlockSize() <= 0
+                || properties.getMainframeFtpRecfm() == null
+                || properties.getMainframeFtpRecfm().isBlank()) {
+            throw new IllegalStateException(
+                    "Mainframe FTP dataset attributes are invalid.");
+        }
 
-        processBuilder.redirectErrorStream(true);
+        if (sourceFilePaths == null || sourceFilePaths.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "At least one source RTR file path is required for Mainframe RTR generation.");
+        }
 
-        // Pass the required values to the PowerShell script.
-        var environment = processBuilder.environment();
+        String joinedSourcePaths = String.join(";", sourceFilePaths);
 
-        environment.put("RTR_REMOTE_SERVER",
-                properties.getRemoteServer());
+        Process process = null;
 
-        environment.put("RTR_CONNECTION_TIMEOUT_SECONDS",
-                String.valueOf(properties.getConnectionTimeoutSeconds()));
+        try {
+            ProcessBuilder processBuilder = new ProcessBuilder(
+                    properties.getPowerShellExecutable(),
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass",
+                    "-EncodedCommand",
+                    encodePowerShell(RTR_COPY_POWERSHELL_SCRIPT));
 
-        environment.put("RTR_REMOTE_USERNAME",
-                properties.getRemoteUsername() == null
-                        ? ""
-                        : properties.getRemoteUsername());
+            processBuilder.redirectErrorStream(true);
 
-        environment.put("RTR_REMOTE_PASSWORD",
-                properties.getRemotePassword() == null
-                        ? ""
-                        : properties.getRemotePassword());
+            var environment = processBuilder.environment();
 
-        environment.put("RTR_COPY_SOURCE_PATH", joinedSourcePaths);
-        environment.put("RTR_COPY_DESTINATION_PATH", destinationFilePath);
+            environment.put("RTR_REMOTE_SERVER",
+                    properties.getRemoteServer());
+            environment.put("RTR_CONNECTION_TIMEOUT_SECONDS",
+                    String.valueOf(properties.getConnectionTimeoutSeconds()));
+            environment.put("RTR_REMOTE_USERNAME",
+                    properties.getRemoteUsername() == null
+                            ? ""
+                            : properties.getRemoteUsername());
+            environment.put("RTR_REMOTE_PASSWORD",
+                    properties.getRemotePassword() == null
+                            ? ""
+                            : properties.getRemotePassword());
+            environment.put("RTR_COPY_SOURCE_PATH", joinedSourcePaths);
+            environment.put("RTR_COPY_DESTINATION_PATH", destinationFilePath);
+            environment.put("RTR_MAINFRAME_FTP_HOST",
+                    properties.getMainframeFtpHost());
+            environment.put("RTR_MAINFRAME_FTP_USERNAME",
+                    properties.getMainframeFtpUsername());
+            environment.put("RTR_MAINFRAME_FTP_PASSWORD",
+                    properties.getMainframeFtpPassword());
+            environment.put("RTR_MAINFRAME_FTP_LRECL",
+                    String.valueOf(properties.getMainframeFtpLrecl()));
+            environment.put("RTR_MAINFRAME_FTP_RECFM",
+                    properties.getMainframeFtpRecfm());
+            environment.put("RTR_MAINFRAME_FTP_BLOCK_SIZE",
+                    String.valueOf(properties.getMainframeFtpBlockSize()));
 
-        process = processBuilder.start();
+            process = processBuilder.start();
 
-        boolean completed = process.waitFor(
-                properties.getExecutionTimeoutSeconds(),
-                TimeUnit.SECONDS);
+            boolean completed = process.waitFor(
+                    properties.getExecutionTimeoutSeconds(),
+                    TimeUnit.SECONDS);
 
-        if (!completed) {
-            process.destroyForcibly();
+            if (!completed) {
+                process.destroyForcibly();
+                throw new RuntimeException(
+                        "Mainframe RTR FTP transfer timed out.");
+            }
+
+            String commandOutput = new String(
+                    process.getInputStream().readAllBytes(),
+                    StandardCharsets.UTF_8);
+
+            int processExitCode = process.exitValue();
+
+            String copiedSource = markerValue(
+                    commandOutput, "__RTR_COPY_SOURCE__=");
+            String copiedDestination = markerValue(
+                    commandOutput, "__RTR_COPY_DESTINATION__=");
+            String copiedFileSize = markerValue(
+                    commandOutput, "__RTR_COPY_SIZE__=");
+            String ftpSuccess = markerValue(
+                    commandOutput, "__RTR_FTP_SUCCESS__=");
+            String ftpDataset = markerValue(
+                    commandOutput, "__RTR_FTP_DATASET__=");
+
+            if (processExitCode != 0) {
+                throw new RuntimeException(
+                        "Mainframe RTR failed. "
+                                + usefulOutput(commandOutput, "", properties));
+            }
+
+            if (!joinedSourcePaths.equalsIgnoreCase(copiedSource)
+                    || !destinationFilePath.equalsIgnoreCase(copiedDestination)) {
+                throw new RuntimeException(
+                        "Mainframe RTR copy returned unexpected file paths. "
+                                + usefulOutput(commandOutput, "", properties));
+            }
+
+            if (copiedFileSize == null
+                    || copiedFileSize.isBlank()
+                    || Long.parseLong(copiedFileSize) <= 0) {
+                throw new RuntimeException(
+                        "Mainframe RTR file was created with an invalid file size. "
+                                + usefulOutput(commandOutput, "", properties));
+            }
+
+            if (!"true".equalsIgnoreCase(ftpSuccess)
+                    || ftpDataset == null
+                    || ftpDataset.isBlank()
+                    || !destinationFilePath.endsWith("\\"
+                            + ftpDataset)) {
+                throw new RuntimeException(
+                        "Mainframe RTR FTP transfer did not complete successfully. "
+                                + usefulOutput(commandOutput, "", properties));
+            }
+
+            return destinationFilePath;
+
+        } catch (InterruptedException e) {
+            if (process != null) {
+                process.destroyForcibly();
+            }
+
+            Thread.currentThread().interrupt();
+
             throw new RuntimeException(
-                    "Additional RTR copy timed out.");
-        }
+                    "Mainframe RTR copy was interrupted.", e);
 
-        String commandOutput = new String(
-                process.getInputStream().readAllBytes(),
-                StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            if (process != null && process.isAlive()) {
+                process.destroyForcibly();
+            }
 
-        int processExitCode = process.exitValue();
+            if (e instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
 
-        String copiedSource = markerValue(
-                commandOutput, "__RTR_COPY_SOURCE__=");
-
-        String copiedDestination = markerValue(
-                commandOutput, "__RTR_COPY_DESTINATION__=");
-
-        String copiedFileSize = markerValue(
-                commandOutput, "__RTR_COPY_SIZE__=");
-
-        if (processExitCode != 0) {
             throw new RuntimeException(
-                    "Mainframe RTR failed. "
-                            + usefulOutput(commandOutput, "", properties));
+                    "Unable to Create the Mainframe file.", e);
         }
-
-        if (!joinedSourcePaths.equalsIgnoreCase(copiedSource)
-                || !destinationFilePath.equalsIgnoreCase(copiedDestination)) {
-            throw new RuntimeException(
-                    "Mainframe RTR copy returned unexpected file paths. "
-                            + usefulOutput(commandOutput, "", properties));
-        }
-
-        if (copiedFileSize == null
-                || copiedFileSize.isBlank()
-                || Long.parseLong(copiedFileSize) <= 0) {
-            throw new RuntimeException(
-                    "Mainframe RTR file was created with an invalid file size. "
-                            + usefulOutput(commandOutput, "", properties));
-        }
-
-        return destinationFilePath;
-
-    } catch (InterruptedException e) {
-        if (process != null) {
-            process.destroyForcibly();
-        }
-
-        Thread.currentThread().interrupt();
-
-        throw new RuntimeException(
-                "Mainframe RTR copy was interrupted.", e);
-
-    } catch (Exception e) {
-        if (process != null && process.isAlive()) {
-            process.destroyForcibly();
-        }
-
-        if (e instanceof RuntimeException runtimeException) {
-            throw runtimeException;
-        }
-
-        throw new RuntimeException(
-                "Unable to Create the Mainframe file.", e);
     }
-}
 
 
     public String generateRteFile(

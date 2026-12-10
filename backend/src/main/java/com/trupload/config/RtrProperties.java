@@ -17,6 +17,12 @@ public class RtrProperties {
     private String databasePassword;
     private String remoteUsername;
     private String remotePassword;
+    private String mainframeFtpHost;
+    private String mainframeFtpUsername;
+    private String mainframeFtpPassword;
+    private int mainframeFtpLrecl = 316;
+    private String mainframeFtpRecfm = "FB";
+    private int mainframeFtpBlockSize = 31600;
     private String logDirectory = "D:/TRUpload/Logs/RTR";
     private int connectionTimeoutSeconds;
     private int executionTimeoutSeconds;
@@ -91,6 +97,54 @@ public class RtrProperties {
 
     public void setRemotePassword(String remotePassword) {
         this.remotePassword = remotePassword;
+    }
+
+    public String getMainframeFtpHost() {
+        return mainframeFtpHost;
+    }
+
+    public void setMainframeFtpHost(String mainframeFtpHost) {
+        this.mainframeFtpHost = mainframeFtpHost;
+    }
+
+    public String getMainframeFtpUsername() {
+        return mainframeFtpUsername;
+    }
+
+    public void setMainframeFtpUsername(String mainframeFtpUsername) {
+        this.mainframeFtpUsername = mainframeFtpUsername;
+    }
+
+    public String getMainframeFtpPassword() {
+        return mainframeFtpPassword;
+    }
+
+    public void setMainframeFtpPassword(String mainframeFtpPassword) {
+        this.mainframeFtpPassword = mainframeFtpPassword;
+    }
+
+    public int getMainframeFtpLrecl() {
+        return mainframeFtpLrecl;
+    }
+
+    public void setMainframeFtpLrecl(int mainframeFtpLrecl) {
+        this.mainframeFtpLrecl = mainframeFtpLrecl;
+    }
+
+    public String getMainframeFtpRecfm() {
+        return mainframeFtpRecfm;
+    }
+
+    public void setMainframeFtpRecfm(String mainframeFtpRecfm) {
+        this.mainframeFtpRecfm = mainframeFtpRecfm;
+    }
+
+    public int getMainframeFtpBlockSize() {
+        return mainframeFtpBlockSize;
+    }
+
+    public void setMainframeFtpBlockSize(int mainframeFtpBlockSize) {
+        this.mainframeFtpBlockSize = mainframeFtpBlockSize;
     }
 
     public String getLogDirectory() {

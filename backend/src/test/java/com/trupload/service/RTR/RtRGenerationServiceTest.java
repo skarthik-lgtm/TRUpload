@@ -6,6 +6,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.util.List;
+
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -35,6 +37,12 @@ class RtRGenerationServiceTest {
         properties.setDatabasePassword("configured-secret");
         properties.setConnectionTimeoutSeconds(30);
         properties.setExecutionTimeoutSeconds(300);
+        properties.setMainframeFtpHost("mvs1.cswg.com");
+        properties.setMainframeFtpUsername("FTPTRANP");
+        properties.setMainframeFtpPassword("configured-secret");
+        properties.setMainframeFtpLrecl(316);
+        properties.setMainframeFtpRecfm("FB");
+        properties.setMainframeFtpBlockSize(31600);
         service = new RtRGenerationService(properties, remoteExecutionService);
     }
 
@@ -66,5 +74,70 @@ class RtRGenerationServiceTest {
                 () -> service.generate("CSTRSB_QA", "0729S16", "testuser"));
 
         verifyNoInteractions(remoteExecutionService);
+    }
+
+    @Test
+    void createsCombinedMainframeFileBeforeFtpTransfer() {
+        when(remoteExecutionService.GenerateMainframeRtrFile(
+                properties,
+                List.of(
+                        "D:\\RTE\\0729S16.rtr",
+                        "D:\\RTE\\0729S17.rtr"),
+                "D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD"))
+                .thenReturn("D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD");
+
+        assertEquals(
+                "D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD",
+                service.generateMainframeRtrFile(
+                        List.of("0729S16", "0729S17"),
+                        "WL",
+                        "P"));
+
+        verify(remoteExecutionService).GenerateMainframeRtrFile(
+                properties,
+                List.of(
+                        "D:\\RTE\\0729S16.rtr",
+                        "D:\\RTE\\0729S17.rtr"),
+                "D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD");
+    }
+
+    @Test
+    void requiresMainframeFtpCredentialsBeforeTransfer() {
+        properties.setMainframeFtpPassword("");
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> service.generateMainframeRtrFile("0729S16", "WL"));
+
+        verifyNoInteractions(remoteExecutionService);
+    }
+
+    @Test
+    void requiresValidMainframeDatasetAttributesBeforeTransfer() {
+        properties.setMainframeFtpLrecl(0);
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> service.generateMainframeRtrFile("0729S16", "WL"));
+
+        verifyNoInteractions(remoteExecutionService);
+    }
+
+    @Test
+    void usesTPrefixForQaMainframeFilename() {
+        when(remoteExecutionService.GenerateMainframeRtrFile(
+                properties,
+                List.of("D:\\RTE\\0729S16.rtr"),
+                "D:\\RTE\\T.CS.WH.WVTRKWL.UPLOAD"))
+                .thenReturn("D:\\RTE\\T.CS.WH.WVTRKWL.UPLOAD");
+
+        assertEquals(
+                "D:\\RTE\\T.CS.WH.WVTRKWL.UPLOAD",
+                service.generateMainframeRtrFile("0729S16", "WL", "T"));
+
+        verify(remoteExecutionService).GenerateMainframeRtrFile(
+                properties,
+                List.of("D:\\RTE\\0729S16.rtr"),
+                "D:\\RTE\\T.CS.WH.WVTRKWL.UPLOAD");
     }
 }
