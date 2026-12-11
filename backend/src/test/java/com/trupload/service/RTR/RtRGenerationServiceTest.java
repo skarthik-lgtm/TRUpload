@@ -83,11 +83,11 @@ class RtRGenerationServiceTest {
                 List.of(
                         "D:\\RTE\\0729S16.rtr",
                         "D:\\RTE\\0729S17.rtr"),
-                "D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD"))
-                .thenReturn("D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD");
+                "D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD.rtr"))
+                .thenReturn("D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD.rtr");
 
         assertEquals(
-                "D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD",
+                "D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD.rtr",
                 service.generateMainframeRtrFile(
                         List.of("0729S16", "0729S17"),
                         "WL",
@@ -98,7 +98,7 @@ class RtRGenerationServiceTest {
                 List.of(
                         "D:\\RTE\\0729S16.rtr",
                         "D:\\RTE\\0729S17.rtr"),
-                "D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD");
+                "D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD.rtr");
     }
 
     @Test
@@ -128,16 +128,16 @@ class RtRGenerationServiceTest {
         when(remoteExecutionService.GenerateMainframeRtrFile(
                 properties,
                 List.of("D:\\RTE\\0729S16.rtr"),
-                "D:\\RTE\\T.CS.WH.WVTRKWL.UPLOAD"))
-                .thenReturn("D:\\RTE\\T.CS.WH.WVTRKWL.UPLOAD");
+                "D:\\RTE\\T.CS.WH.WVTRKWL.UPLOAD.rtr"))
+                .thenReturn("D:\\RTE\\T.CS.WH.WVTRKWL.UPLOAD.rtr");
 
         assertEquals(
-                "D:\\RTE\\T.CS.WH.WVTRKWL.UPLOAD",
+                "D:\\RTE\\T.CS.WH.WVTRKWL.UPLOAD.rtr",
                 service.generateMainframeRtrFile("0729S16", "WL", "T"));
 
         verify(remoteExecutionService).GenerateMainframeRtrFile(
                 properties,
                 List.of("D:\\RTE\\0729S16.rtr"),
-                "D:\\RTE\\T.CS.WH.WVTRKWL.UPLOAD");
+                "D:\\RTE\\T.CS.WH.WVTRKWL.UPLOAD.rtr");
     }
 }

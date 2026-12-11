@@ -8,19 +8,25 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.stereotype.Service;
-import org.springframework.web.server.ResponseStatusException;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.stereotype.Service;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import com.trupload.api.upload.FailedUploadRecord;
 import com.trupload.api.upload.UploadRecordResult;
 import com.trupload.api.upload.UploadRequest;
 import com.trupload.api.upload.UploadResponse;
+import com.trupload.api.upload.UploadProgressResponse;
 import com.trupload.api.upload.UploadPreflightResponse;
 import com.trupload.api.upload.UploadSelection;
 import com.trupload.api.upload.SuccessfulUploadRecord;
@@ -32,14 +38,17 @@ import jakarta.annotation.PostConstruct;
 @Service
 public class BillingUploadService {
 
+        private static final Logger LOGGER = LoggerFactory.getLogger(BillingUploadService.class);
         private static final Pattern SAFE_DATABASE_NAME = Pattern.compile("CSTR[A-Za-z0-9_]*");
         private static final String MAINFRAME_TRANSFER_SUCCESS_STATUS = "File Transfered To Mainframe";
         private static final String MAINFRAME_TRANSFER_FAILURE_STATUS = "Mainframe File Transfer Failed";
+        private static final Duration PROGRESS_RETENTION = Duration.ofHours(1);
         private final JdbcTemplate sqlServerJdbcTemplate;
         private final DatabaseInstanceService databaseInstanceService;
         private final RtRGenerationService rtrGenerationService;
         private final RteGenerationService rteGenerationService;
         private final BillingRouteValidator routeValidator = new BillingRouteValidator();
+        private final ConcurrentHashMap<UUID, UploadProgressState> uploadProgress = new ConcurrentHashMap<>();
 
         public BillingUploadService(
                         @Qualifier("sqlServerJdbcTemplate") JdbcTemplate sqlServerJdbcTemplate,
@@ -95,6 +104,14 @@ public class BillingUploadService {
                         UploadRequest request,
                         String uploadedBy,
                         String userRole) {
+                return upload(request, uploadedBy, userRole, null);
+        }
+
+        public UploadResponse upload(
+                        UploadRequest request,
+                        String uploadedBy,
+                        String userRole,
+                        UUID operationId) {
 
                 if (request == null || request.selections() == null
                                 || request.selections().isEmpty()) {
@@ -122,13 +139,36 @@ public class BillingUploadService {
                 }
 
                 UUID batchId = UUID.randomUUID();
+                pruneUploadProgress();
+                UploadProgressState progress = operationId == null
+                                ? null
+                                : new UploadProgressState(
+                                                uploadedBy,
+                                                selections.size(),
+                                                rteGenerationService != null);
+                if (progress != null
+                                && uploadProgress.putIfAbsent(operationId, progress) != null) {
+                        throw new ResponseStatusException(
+                                        HttpStatus.CONFLICT,
+                                        "This upload operation is already in progress.");
+                }
 
-                sqlServerJdbcTemplate.update("""
+                try {
+                        sqlServerJdbcTemplate.update("""
                                 INSERT INTO [TRUpload].[dbo].[UploadBatch]
                                     (UploadBatchId, UploadedBy, UserRole, Status, RequestedCount)
                                 VALUES (?, ?, ?, 'IN_PROGRESS', ?)
                                 """,
                                 batchId, uploadedBy, userRole, selections.size());
+                } catch (RuntimeException databaseFailure) {
+                        LOGGER.error(
+                                        "Could not start upload batch {} for operation {}.",
+                                        batchId, operationId, databaseFailure);
+                        if (progress != null) {
+                                uploadProgress.remove(operationId, progress);
+                        }
+                        throw databaseFailure;
+                }
 
                 List<UploadRecordResult> results = new ArrayList<>();
                 LinkedHashSet<String> shuttleWarnings = new LinkedHashSet<>();
@@ -190,6 +230,7 @@ public class BillingUploadService {
                                                         "FAILED", List.of(reason), shuttle));
 
                                         failedCount++;
+                                        markGroupGenerationFailure(progress, rteGenerationService != null);
                                         activeGroupResultId = 0;
                                         continue;
                                 }
@@ -223,6 +264,7 @@ public class BillingUploadService {
 
                                         failedCount++;
 
+                                        markGroupGenerationFailure(progress, rteGenerationService != null);
                                         databaseInstanceService.invalidateRouteCache(databaseName);
                                         activeGroupResultId = 0;
                                         continue;
@@ -287,6 +329,7 @@ public class BillingUploadService {
                                         }
 
                                         failedCount += groupFailedCount;
+                                        markGroupGenerationFailure(progress, rteGenerationService != null);
 
                                         sqlServerJdbcTemplate.update("""
                                                         UPDATE [TRUpload].[dbo].[UploadGroupResult]
@@ -312,13 +355,20 @@ public class BillingUploadService {
                                         outputFilePath = rtrGenerationService.generate(
                                                         databaseName, routeGroupId, uploadedBy);
                                 } catch (RuntimeException generationFailure) {
+                                        LOGGER.error(
+                                                        "RTR generation failed for upload {} (database {}, group {}).",
+                                                        batchId, databaseName, routeGroupId, generationFailure);
+                                        markGroupGenerationFailure(progress, rteGenerationService != null);
                                         failedCount += recordGenerationFailure(
                                                         databaseName, routeGroupId, uploadedBy, groupResultId,
                                                         shuttle, routes.size(), checks, results,
-                                                        "RTR generation failed: "
-                                                                        + safeFailureMessage(generationFailure));
+                                                        "RTR file generation failed. Contact support with upload reference "
+                                                                        + batchId + ".");
                                         activeGroupResultId = 0;
                                         continue;
+                                }
+                                if (progress != null) {
+                                        progress.completeRtr(true);
                                 }
 
                                 String sourceFacilityCode;
@@ -378,12 +428,16 @@ public class BillingUploadService {
                                         }
 
                                 } catch (RuntimeException mainframeFailure) {
+                                        LOGGER.error(
+                                                        "Mainframe file preparation failed for upload {} (database {}, group {}).",
+                                                        batchId, databaseName, routeGroupId, mainframeFailure);
+                                        markGroupRteFailure(progress, rteGenerationService != null);
 
                                         failedCount += recordGenerationFailure(
                                                         databaseName, routeGroupId, uploadedBy, groupResultId,
                                                         shuttle, routes.size(), checks, results,
-                                                        "Mainframe RTR generation failed: "
-                                                                        + safeFailureMessage(mainframeFailure));
+                                                        "Mainframe file generation failed. Contact support with upload reference "
+                                                                        + batchId + ".");
 
                                         activeGroupResultId = 0;
                                         continue;
@@ -391,16 +445,28 @@ public class BillingUploadService {
                                 String rteFilePath = null;
                                 if (rteGenerationService != null) {
                                         try {
+                                                if (progress != null) {
+                                                        progress.startRte();
+                                                }
                                                 rteFilePath = rteGenerationService.generateRte(
                                                                 routeGroupId, uploadedBy);
                                         } catch (RuntimeException rteFailure) {
+                                                LOGGER.error(
+                                                                "RTE generation failed for upload {} (database {}, group {}).",
+                                                                batchId, databaseName, routeGroupId, rteFailure);
+                                                if (progress != null) {
+                                                        progress.completeRte(false);
+                                                }
                                                 failedCount += recordGenerationFailure(
                                                                 databaseName, routeGroupId, uploadedBy, groupResultId,
                                                                 shuttle, routes.size(), checks, results,
-                                                                "RTE generation failed: "
-                                                                                + safeFailureMessage(rteFailure));
+                                                                "RTE file generation failed. Contact support with upload reference "
+                                                                                + batchId + ".");
                                                 activeGroupResultId = 0;
                                                 continue;
+                                        }
+                                        if (progress != null) {
+                                                progress.completeRte(true);
                                         }
                                 }
 
@@ -463,6 +529,9 @@ public class BillingUploadService {
                                 activeGroupResultId = 0;
                         }
 
+                        if (progress != null) {
+                                progress.beginMainframe(mainframeTransfers.size());
+                        }
                         for (var entry : mainframeTransfers.entrySet()) {
                                 String[] mainframeKey = entry.getKey().split("\\|", 2);
                                 List<MainframeSuccessContext> transferContexts = entry.getValue();
@@ -478,8 +547,11 @@ public class BillingUploadService {
                                                         mainframeKey[1],
                                                         mainframeKey[0]);
                                 } catch (RuntimeException transferFailure) {
-                                        String failureReason = "Mainframe FTP transfer failed: "
-                                                        + safeFailureMessage(transferFailure);
+                                        LOGGER.error(
+                                                        "Mainframe file transfer failed for upload {} (facility key {}).",
+                                                        batchId, mainframeKey[1], transferFailure);
+                                        String failureReason = "Mainframe FTP transfer failed. No billing records were uploaded. "
+                                                        + "Contact support with upload reference " + batchId + ".";
 
                                         for (MainframeSuccessContext context : transferContexts) {
                                                 failedCount += recordMainframeTransferFailure(
@@ -487,10 +559,16 @@ public class BillingUploadService {
                                                                 failureReason,
                                                                 results);
                                         }
+                                        if (progress != null) {
+                                                progress.completeMainframe(false);
+                                        }
                                         continue;
                                 }
 
                                 generatedFiles.add(mainframeRtrFilePath);
+                                if (progress != null) {
+                                        progress.completeMainframe(true);
+                                }
                                 for (MainframeSuccessContext context : transferContexts) {
                                         completeMainframeUpload(context);
                                         generatedCount += context.checks().size();
@@ -503,10 +581,14 @@ public class BillingUploadService {
                                 }
                         }
                 } catch (RuntimeException unexpectedFailure) {
-                        String failureSummary = "Unexpected upload processing error: "
-                                        + unexpectedFailure.getClass().getSimpleName()
-                                        + (unexpectedFailure.getMessage() == null ? ""
-                                                        : ": " + unexpectedFailure.getMessage());
+                        if (progress != null) {
+                                progress.finishWithFailure();
+                        }
+                        LOGGER.error(
+                                        "Unexpected upload processing failure for batch {} and operation {}.",
+                                        batchId, operationId, unexpectedFailure);
+                        String failureSummary = "Upload processing failed. Contact support with upload reference "
+                                        + batchId + ".";
 
                         if (activeGroupResultId != 0) {
                                 try {
@@ -564,10 +646,171 @@ public class BillingUploadService {
                                 warningCount,
                                 batchId);
 
+                if (progress != null) {
+                        progress.finish();
+                }
+
                 return new UploadResponse(
                                 batchId, generatedCount, failedCount,
                                 List.copyOf(shuttleWarnings), List.copyOf(generatedFiles),
                                 List.copyOf(results));
+        }
+
+        public UploadProgressResponse getUploadProgress(UUID operationId, String requestedBy) {
+                pruneUploadProgress();
+                UploadProgressState progress = uploadProgress.get(operationId);
+                if (progress == null || !progress.belongsTo(requestedBy)) {
+                        throw new ResponseStatusException(
+                                        HttpStatus.NOT_FOUND,
+                                        "Upload progress was not found.");
+                }
+                return progress.snapshot();
+        }
+
+        private void pruneUploadProgress() {
+                Instant expiredBefore = Instant.now().minus(PROGRESS_RETENTION);
+                uploadProgress.entrySet().removeIf(entry -> entry.getValue().updatedBefore(expiredBefore));
+        }
+
+        private void markGroupGenerationFailure(UploadProgressState progress, boolean rteEnabled) {
+                if (progress != null) {
+                        progress.completeRtr(false);
+                        if (rteEnabled) {
+                                progress.completeRte(false);
+                        }
+                }
+        }
+
+        private void markGroupRteFailure(UploadProgressState progress, boolean rteEnabled) {
+                if (progress != null && rteEnabled) {
+                        progress.completeRte(false);
+                }
+        }
+
+        private static final class UploadProgressState {
+                private final String owner;
+                private final int groupTotal;
+                private final boolean rteEnabled;
+                private int rtrCompleted;
+                private int rtrFailed;
+                private int rteCompleted;
+                private int rteFailed;
+                private int mainframeTotal;
+                private int mainframeCompleted;
+                private int mainframeFailed;
+                private boolean rtrStarted = true;
+                private boolean rteStarted;
+                private boolean mainframeStarted;
+                private boolean complete;
+                private Instant updatedAt = Instant.now();
+
+                private UploadProgressState(
+                                String owner,
+                                int groupTotal,
+                                boolean rteEnabled) {
+                        this.owner = owner;
+                        this.groupTotal = groupTotal;
+                        this.rteEnabled = rteEnabled;
+                }
+
+                private synchronized void startRte() {
+                        rteStarted = true;
+                        updatedAt = Instant.now();
+                }
+
+                private synchronized void completeRtr(boolean success) {
+                        if (success) {
+                                rtrCompleted++;
+                        } else {
+                                rtrFailed++;
+                        }
+                        updatedAt = Instant.now();
+                }
+
+                private synchronized void completeRte(boolean success) {
+                        rteStarted = true;
+                        if (success) {
+                                rteCompleted++;
+                        } else {
+                                rteFailed++;
+                        }
+                        updatedAt = Instant.now();
+                }
+
+                private synchronized void beginMainframe(int transferTotal) {
+                        mainframeStarted = true;
+                        mainframeTotal = transferTotal;
+                        updatedAt = Instant.now();
+                }
+
+                private synchronized void completeMainframe(boolean success) {
+                        if (success) {
+                                mainframeCompleted++;
+                        } else {
+                                mainframeFailed++;
+                        }
+                        updatedAt = Instant.now();
+                }
+
+                private synchronized void finish() {
+                        complete = true;
+                        updatedAt = Instant.now();
+                }
+
+                private synchronized void finishWithFailure() {
+                        rtrFailed += Math.max(0, groupTotal - rtrCompleted - rtrFailed);
+                        if (rteEnabled) {
+                                rteStarted = true;
+                                rteFailed += Math.max(0, groupTotal - rteCompleted - rteFailed);
+                        }
+                        if (mainframeStarted) {
+                                mainframeFailed += Math.max(
+                                                0, mainframeTotal - mainframeCompleted - mainframeFailed);
+                        }
+                        complete = true;
+                        updatedAt = Instant.now();
+                }
+
+                private synchronized boolean belongsTo(String username) {
+                        return owner.equals(username);
+                }
+
+                private synchronized boolean updatedBefore(Instant instant) {
+                        return updatedAt.isBefore(instant);
+                }
+
+                private synchronized UploadProgressResponse snapshot() {
+                        UploadProgressResponse.Stage rte = rteEnabled
+                                        ? stage(rteStarted, rteCompleted, rteFailed, groupTotal)
+                                        : new UploadProgressResponse.Stage("SKIPPED", 0, 0);
+                        return new UploadProgressResponse(
+                                        complete,
+                                        stage(rtrStarted, rtrCompleted, rtrFailed, groupTotal),
+                                        rte,
+                                        stage(mainframeStarted, mainframeCompleted,
+                                                        mainframeFailed, mainframeTotal));
+                }
+
+                private UploadProgressResponse.Stage stage(
+                                boolean started,
+                                int completed,
+                                int failed,
+                                int total) {
+                        String status;
+                        if (total == 0) {
+                                status = started ? "SKIPPED" : "PENDING";
+                        } else if (completed + failed < total) {
+                                status = started ? "IN_PROGRESS" : "PENDING";
+                        } else if (failed == 0) {
+                                status = "SUCCESS";
+                        } else if (completed == 0) {
+                                status = "FAILED";
+                        } else {
+                                status = "PARTIAL";
+                        }
+                        return new UploadProgressResponse.Stage(
+                                        status, completed + failed, total);
+                }
         }
 
         public List<UploadPreflightResponse> preflight(UploadRequest request) {
@@ -733,10 +976,32 @@ public class BillingUploadService {
                                         rs.getString("RouteGroupId"),
                                         rs.getString("RouteId"),
                                         dispatchDate == null ? null : dispatchDate.toLocalDate(),
-                                        rs.getString("FailureReason"),
+                                        userFacingFailureReason(rs.getString("FailureReason")),
                                         attemptedAt == null ? null : attemptedAt.toLocalDateTime(),
                                         rs.getString("AttemptedBy"));
                 }, admin ? 1 : 0, username);
+        }
+
+        private String userFacingFailureReason(String reason) {
+                if (reason == null || reason.isBlank()) {
+                        return "Upload failed. Please contact support.";
+                }
+
+                String normalized = reason.stripLeading().toLowerCase(Locale.ROOT);
+                if (normalized.startsWith("mainframe ftp transfer failed:")
+                                || normalized.contains("illegal characters in path")) {
+                        return "Mainframe file transfer failed. Please contact support.";
+                }
+                if (normalized.startsWith("rtr generation failed:")) {
+                        return "RTR file generation failed. Please contact support.";
+                }
+                if (normalized.startsWith("rte generation failed:")) {
+                        return "RTE file generation failed. Please contact support.";
+                }
+                if (normalized.startsWith("mainframe rtr generation failed:")) {
+                        return "Mainframe file generation failed. Please contact support.";
+                }
+                return reason;
         }
 
         public List<SuccessfulUploadRecord> findRecentSuccessfulUploads() {
@@ -862,13 +1127,6 @@ public class BillingUploadService {
                                 """,
                                 routeCount, groupFailedCount, reason, groupResultId);
                 return groupFailedCount;
-        }
-
-        private String safeFailureMessage(RuntimeException failure) {
-                String message = failure.getMessage();
-                return message == null || message.isBlank()
-                                ? failure.getClass().getSimpleName()
-                                : message;
         }
 
         private void completeMainframeUpload(MainframeSuccessContext context) {

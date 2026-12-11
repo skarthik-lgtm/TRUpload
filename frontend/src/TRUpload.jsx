@@ -2,13 +2,46 @@ import { useEffect, useRef, useState } from 'react'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faCheck, faChevronDown, faChevronLeft, faChevronRight, faCircleUser, faCloudArrowUp, faCloud, faFile, faFolder, faHouse, faSearch, faSpinner, faTableList, faTriangleExclamation, faXmark, faUndo } from '@fortawesome/free-solid-svg-icons'
 import { useNavigate } from 'react-router-dom'
-import { getDatabaseRoutes, getFailedUploads, getMyWarehouses, getSuccessfulUploads, getWarehouses, preflightBillingGroup, uploadBillingGroups } from './api.js'
+import { getDatabaseRoutes, getFailedUploads, getMyWarehouses, getSuccessfulUploads, getUploadProgress, getWarehouses, preflightBillingGroup, uploadBillingGroups } from './api.js'
 
 function formatDispatchDates(routes) {
     return [...new Set(routes
         .map((route) => String(route.dispatchDateTime ?? '').match(/^\d{4}-(\d{2})-(\d{2})/) )
         .filter(Boolean)
         .map(([, month, day]) => `${month}/${day}`))]
+}
+
+function createOperationId() {
+    if (window.crypto?.randomUUID) return window.crypto.randomUUID()
+
+    const bytes = new Uint8Array(16)
+    window.crypto.getRandomValues(bytes)
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+function getUploadProgressPercent(progress) {
+    if (!progress) return 0
+    const stages = [progress.rtr, progress.rte, progress.mainframe]
+    const fraction = stages.reduce((sum, stage) => {
+        if (!stage) return sum
+        if (['SUCCESS', 'FAILED', 'PARTIAL', 'SKIPPED'].includes(stage.status)) return sum + 1
+        return sum + (stage.total ? Math.min(1, (stage.completed || 0) / stage.total) : 0)
+    }, 0)
+    return Math.round((fraction / stages.length) * 100)
+}
+
+function getUploadStageMessage(stage) {
+    if (!stage) return 'Waiting'
+    if (stage.status === 'IN_PROGRESS') return `In progress (${stage.completed}/${stage.total} groups)`
+    if (stage.status === 'SUCCESS') return `Complete (${stage.completed}/${stage.total} groups)`
+    if (stage.status === 'FAILED') return 'Failed'
+    if (stage.status === 'PARTIAL') return `Partially complete (${stage.completed}/${stage.total} groups)`
+    if (stage.status === 'SKIPPED') return 'Not required'
+    if (stage.status === 'UNKNOWN') return 'Status unavailable'
+    return 'Waiting'
 }
 
 
@@ -30,11 +63,13 @@ function TRUpload({ username, role, onLogout }) {
     const [rteFileName, setRteFileName] = useState('')
     const [isRteConfirmationOpen, setIsRteConfirmationOpen] = useState(false)
     const [isUploadProgressOpen, setIsUploadProgressOpen] = useState(false)
+    const [uploadProgress, setUploadProgress] = useState(null)
+    const [uploadProgressComplete, setUploadProgressComplete] = useState(false)
+    const [uploadProgressError, setUploadProgressError] = useState('')
+    const [uploadProgressNotice, setUploadProgressNotice] = useState('')
     const [isValidationPreviewOpen, setIsValidationPreviewOpen] = useState(false)
     const [isPreflighting, setIsPreflighting] = useState(false)
     const [validationProgress, setValidationProgress] = useState([])
-    const [isUploadSuccessOpen, setIsUploadSuccessOpen] = useState(false)
-    const [isValidationFailureOpen, setIsValidationFailureOpen] = useState(false)
     const [uploadResult, setUploadResult] = useState(null)
     const [isShuttleWarningOpen, setIsShuttleWarningOpen] = useState(false)
     const [isFailedView, setIsFailedView] = useState(false)
@@ -52,6 +87,14 @@ function TRUpload({ username, role, onLogout }) {
         ? ['Make RTE File', 'One Shuttle File', 'Load Shuttle File', 'Audit Logs', 'Account Requests', 'About']
         : ['Audit Logs', 'About']
     const pageSize = 10
+    const uploadStages = [
+        { key: 'rtr', label: 'RTR files created' },
+        { key: 'rte', label: 'RTE files created' },
+        { key: 'mainframe', label: 'Mainframe file transfer' },
+    ]
+    const uploadPercent = getUploadProgressPercent(uploadProgress)
+    const uploadFailedCount = uploadResult?.failedCount ?? 0
+    const uploadHasFailures = Boolean(uploadProgressError) || uploadFailedCount > 0
 
     useEffect(() => {
         let isCurrentRequest = true
@@ -222,9 +265,49 @@ function TRUpload({ username, role, onLogout }) {
     async function runUpload() {
         setIsShuttleWarningOpen(false)
         setIsUploadProgressOpen(true)
+        setUploadProgress({
+            complete: false,
+            rtr: { status: 'IN_PROGRESS', completed: 0, total: selectedGroups.length },
+            rte: { status: 'PENDING', completed: 0, total: selectedGroups.length },
+            mainframe: { status: 'PENDING', completed: 0, total: 0 },
+        })
+        setUploadProgressComplete(false)
+        setUploadProgressError('')
+        setUploadProgressNotice('')
         setUploadResult(null)
+        const operationId = createOperationId()
+        let requestFinished = false
+        let requestError
+        let result
+        const uploadRequest = uploadBillingGroups(
+            selectedGroups.map(({ databaseName, groupId }) => ({ databaseName, routeGroupId: groupId })),
+            operationId,
+        ).then((response) => {
+            result = response
+            requestFinished = true
+        }).catch((error) => {
+            requestError = error
+            requestFinished = true
+        })
+
         try {
-            const result = await uploadBillingGroups(selectedGroups.map(({ databaseName, groupId }) => ({ databaseName, routeGroupId: groupId })))
+            while (!requestFinished) {
+                await new Promise((resolve) => window.setTimeout(resolve, 750))
+                try {
+                    setUploadProgress(await getUploadProgress(operationId))
+                    setUploadProgressNotice('')
+                } catch {
+                    setUploadProgressNotice('Live progress is temporarily unavailable. The upload is continuing.')
+                }
+            }
+            await uploadRequest
+            if (requestError) throw requestError
+
+            try {
+                setUploadProgress(await getUploadProgress(operationId))
+            } catch {
+                setUploadProgressNotice('Final progress details could not be refreshed.')
+            }
             setUploadResult(result)
             const successfulIds = new Set(selectedGroups
                 .filter((group) => {
@@ -237,15 +320,24 @@ function TRUpload({ username, role, onLogout }) {
                 .map((group) => group.id))
             setBillingGroups((current) => current.filter((group) => !successfulIds.has(group.id)))
             setSelected((current) => current.filter((id) => !successfulIds.has(id)))
-            setIsUploadProgressOpen(false)
-            if ((result.failedCount ?? 0) > 0 || (result.results ?? []).some((record) => record.status === 'FAILED')) {
-                setIsValidationFailureOpen(true)
-            } else {
-                setIsUploadSuccessOpen(true)
-            }
-        } catch (error) {
-            setIsUploadProgressOpen(false)
-            showNotice(error.message || 'File generation failed.')
+            setUploadProgressComplete(true)
+            setUploadProgress((current) => current ? { ...current, complete: true } : current)
+        } catch {
+            setUploadProgressError(`The upload could not be completed. Contact support with reference ${operationId}.`)
+            setUploadProgressComplete(true)
+            setUploadProgress((current) => current ? {
+                ...current,
+                complete: true,
+                rtr: ['IN_PROGRESS', 'PENDING'].includes(current.rtr?.status)
+                    ? { ...current.rtr, status: 'UNKNOWN' }
+                    : current.rtr,
+                rte: ['IN_PROGRESS', 'PENDING'].includes(current.rte?.status)
+                    ? { ...current.rte, status: 'UNKNOWN' }
+                    : current.rte,
+                mainframe: ['IN_PROGRESS', 'PENDING'].includes(current.mainframe?.status)
+                    ? { ...current.mainframe, status: 'UNKNOWN' }
+                    : current.mainframe,
+            } : current)
         }
     }
 
@@ -277,10 +369,6 @@ function TRUpload({ username, role, onLogout }) {
         } finally {
             setIsLoadingSuccessful(false)
         }
-    }
-
-    function closeUploadResult() {
-        setIsUploadSuccessOpen(false)
     }
 
     function confirmResetBillings() {
@@ -497,51 +585,68 @@ function TRUpload({ username, role, onLogout }) {
                 </section>
             </div>}
             {isUploadProgressOpen && <div className="upload-progress-backdrop" role="dialog" aria-modal="true" aria-labelledby="upload-progress-title">
-                <section className="upload-progress-modal">
-                    <h2 id="upload-progress-title">Transferring files to Mainframe</h2>
-                    <div className="upload-progress-message"><FontAwesomeIcon icon={faSpinner} spin /><span>Applying final checks, generating RTR/RTE files, and transferring the Mainframe RTR file...</span></div>
-                </section>
-            </div>}
-            {isValidationFailureOpen && <div className="upload-success-backdrop" role="dialog" aria-modal="true" aria-labelledby="validation-failure-title">
-                <section className="upload-success-modal">
-                    <div className="upload-success-icon" style={{ background: '#b74747' }}><FontAwesomeIcon icon={faTriangleExclamation} /></div>
-                    <h2 id="validation-failure-title">
-                        {(uploadResult?.results ?? []).some((record) => record.reasons?.some((reason) => reason.toLowerCase().includes('mainframe ftp transfer failed')))
-                            ? 'Mainframe file transfer failed'
-                            : 'File generation failed'}
+                <section className="upload-progress-modal upload-live-progress">
+                    <h2 id="upload-progress-title">
+                        {uploadProgressComplete
+                            ? uploadProgressError
+                                ? 'Upload could not be completed'
+                                : uploadProgress?.mainframe?.status === 'FAILED' || uploadProgress?.mainframe?.status === 'PARTIAL'
+                                    ? 'Mainframe transfer failed'
+                                    : uploadHasFailures ? 'Upload completed with failures' : 'Mainframe transfer successful'
+                            : 'Uploading billing groups'}
                     </h2>
-                    <p>
-                        {(uploadResult?.results ?? []).some((record) => record.reasons?.some((reason) => reason.toLowerCase().includes('mainframe ftp transfer failed')))
-                            ? `${uploadResult?.failedCount ?? 0} route record(s) could not be transferred. No UploadedBilling records were written and their source route groups were not stamped. Failed records are available below.`
-                            : `${uploadResult?.failedCount ?? 0} route record(s) failed validation or file generation and were moved to Failed Upload Records.`}
-                    </p>
-                    {(uploadResult?.results ?? []).filter((record) => record.status === 'FAILED').length > 0 && <ul className="generated-files">
-                        {uploadResult.results.filter((record) => record.status === 'FAILED').map((record) => (
-                            <li key={`${record.databaseName}-${record.routeGroupId}-${record.routeId}`}>
-                                {record.databaseName} / {record.routeGroupId} / {record.routeId}: {record.reasons?.join(' ') || 'Upload failed.'}
+                    <div className="upload-progress-meter">
+                        <div
+                            className="upload-progress-meter-track"
+                            role="progressbar"
+                            aria-label="Billing upload progress"
+                            aria-valuemin="0"
+                            aria-valuemax="100"
+                            aria-valuenow={uploadPercent}
+                        >
+                            <span style={{ width: `${uploadPercent}%` }} />
+                        </div>
+                        <strong>{uploadPercent}%</strong>
+                    </div>
+                    <ol className="upload-progress-steps" aria-live="polite">
+                        {uploadStages.map(({ key, label }) => {
+                            const stage = uploadProgress?.[key]
+                            const status = stage?.status ?? 'PENDING'
+                            const failed = status === 'FAILED' || status === 'PARTIAL'
+                            const complete = status === 'SUCCESS' || status === 'SKIPPED'
+                            const icon = failed ? faTriangleExclamation : complete ? faCheck : status === 'IN_PROGRESS' ? faSpinner : faCloud
+                            return <li className={`upload-progress-step status-${status.toLowerCase()}`} key={key}>
+                                <span className="upload-progress-step-icon" aria-hidden="true">
+                                    <FontAwesomeIcon icon={icon} spin={status === 'IN_PROGRESS'} />
+                                </span>
+                                <span className="upload-progress-step-copy">
+                                    <strong>{label}</strong>
+                                    <small>{getUploadStageMessage(stage)}</small>
+                                </span>
                             </li>
-                        ))}
-                    </ul>}
-                    <div className="action-modal-footer">
-                        <button className="modal-secondary-button" type="button" onClick={() => setIsValidationFailureOpen(false)}>Close</button>
-                        <button className="modal-primary-button" type="button" onClick={() => { setIsValidationFailureOpen(false); openFailedRecords() }}>View failed records</button>
-                    </div>
-                </section>
-            </div>}
-            {isUploadSuccessOpen && <div className="upload-success-backdrop" role="dialog" aria-modal="true" aria-labelledby="upload-success-title">
-                <section className="upload-success-modal">
-                    <div className="upload-success-icon"><FontAwesomeIcon icon={faCheck} /></div>
-                    <h2 id="upload-success-title">File Transfer Complete</h2>
-                    <p>
-                        The Mainframe file was transferred successfully for {uploadResult?.generatedCount ?? 0} route record(s).
-                        {uploadResult?.failedCount ?? 0} failed.
-                        Successful records were saved to UploadedBilling.
-                    </p>
-                    {uploadResult?.generatedFiles?.length > 0 && <ul className="generated-files">{uploadResult.generatedFiles.map((filePath) => <li key={filePath}>{filePath}</li>)}</ul>}
-                    <div className="action-modal-footer">
-                        {uploadResult?.failedCount > 0 && <button className="modal-secondary-button" type="button" onClick={() => { closeUploadResult(); openFailedRecords() }}>View failed records</button>}
-                        <button className="modal-primary-button" type="button" onClick={closeUploadResult}>OK</button>
-                    </div>
+                        })}
+                    </ol>
+                    {!uploadProgressComplete && <p className="upload-progress-message" role="status">
+                        {uploadProgressNotice || 'Please keep this window open while your files are processed.'}
+                    </p>}
+                    {uploadProgressComplete && <div className="upload-progress-outcome" role="status">
+                        <p>
+                            {uploadProgressError
+                                ? uploadProgressError
+                                : uploadProgress?.mainframe?.status === 'FAILED' || uploadProgress?.mainframe?.status === 'PARTIAL'
+                                    ? 'The Mainframe transfer failed. Affected billing records were not uploaded. Review Failed Upload Records for the standard failure status.'
+                                    : uploadFailedCount > 0
+                                        ? `${uploadFailedCount} route record(s) could not be processed. Review Failed Upload Records for details.`
+                                        : 'The Mainframe file was transferred successfully and the billing records were uploaded.'}
+                        </p>
+                        <div className="action-modal-footer">
+                            {(uploadFailedCount > 0 || uploadProgressError) && <button className="modal-secondary-button" type="button" onClick={async () => {
+                                setIsUploadProgressOpen(false)
+                                await openFailedRecords()
+                            }}>View failed records</button>}
+                            <button className="modal-primary-button" type="button" onClick={() => setIsUploadProgressOpen(false)}>Close</button>
+                        </div>
+                    </div>}
                 </section>
             </div>}
             {isRteModalOpen && <div className="modal-backdrop-custom" role="presentation">

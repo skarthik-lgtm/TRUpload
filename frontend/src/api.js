@@ -39,11 +39,16 @@ export function clearAuthToken() {
     window.localStorage.removeItem('trupload_last_activity')
 }
 
-export function uploadBillingGroups(selections) {
+export function uploadBillingGroups(selections, operationId) {
     return request('/api/uploads', {
         method: 'POST',
+        headers: operationId ? { 'X-Upload-Operation-Id': operationId } : {},
         body: JSON.stringify({ selections }),
     })
+}
+
+export function getUploadProgress(operationId) {
+    return request(`/api/uploads/${encodeURIComponent(operationId)}/progress`)
 }
 
 export function preflightBillingGroup(selection) {

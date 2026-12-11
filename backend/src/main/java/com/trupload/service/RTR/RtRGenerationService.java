@@ -175,7 +175,8 @@ public class RtRGenerationService {
         String mainframeUploadFilePath = outputDirectory
                 + "\\" + normalizedEnvironmentPrefix + ".CS.WH.WVTRK"
                 + sourceFacilityCode
-                + ".UPLOAD";
+                + ".UPLOAD."
+                + fileExtension;
 
         return remoteExecutionService.GenerateMainframeRtrFile(
                 properties,

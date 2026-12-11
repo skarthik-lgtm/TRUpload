@@ -1,12 +1,15 @@
 package com.trupload.api.upload;
 
 import java.util.List;
+import java.util.UUID;
 
 import org.springframework.security.core.Authentication;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -30,6 +33,7 @@ public class BillingUploadController {
     @PostMapping
     public UploadResponse upload(
             @RequestBody UploadRequest request,
+            @RequestHeader(name = "X-Upload-Operation-Id", required = false) UUID operationId,
             Authentication authentication) {
 
         requireAuthenticated(authentication);
@@ -38,7 +42,15 @@ public class BillingUploadController {
         validateUserSelections(request, uploadedBy, isAdmin);
         String userRole = isAdmin ? "ADMIN" : "USER";
 
-        return billingUploadService.upload(request, uploadedBy, userRole);
+        return billingUploadService.upload(request, uploadedBy, userRole, operationId);
+    }
+
+    @GetMapping("/{operationId}/progress")
+    public UploadProgressResponse getUploadProgress(
+            @PathVariable UUID operationId,
+            Authentication authentication) {
+        requireAuthenticated(authentication);
+        return billingUploadService.getUploadProgress(operationId, authentication.getName());
     }
 
     @PostMapping("/preflight")

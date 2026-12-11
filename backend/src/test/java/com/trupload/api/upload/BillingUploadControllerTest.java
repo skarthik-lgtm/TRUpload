@@ -30,22 +30,24 @@ class BillingUploadControllerTest {
     @Test
     void rejectsMissingAuthenticationWithoutCallingUploadService() {
         ResponseStatusException exception = assertThrows(ResponseStatusException.class,
-                () -> controller.upload(new UploadRequest(List.of()), null));
+                () -> controller.upload(new UploadRequest(List.of()), null, null));
 
         assertEquals(401, exception.getStatusCode().value());
         verify(service, never()).upload(org.mockito.ArgumentMatchers.any(),
-                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any());
     }
 
     @Test
     void passesAdminIdentityAndRoleToUploadService() {
         Authentication authentication = authenticated("admin@example.com", "ROLE_ADMIN");
+        UUID operationId = UUID.randomUUID();
         UploadRequest request = new UploadRequest(List.of(new UploadSelection("CSTRAB", "0101T01")));
         UploadResponse expected = new UploadResponse(UUID.randomUUID(), 1, 0, List.of(), List.of(), List.of());
-        when(service.upload(request, "admin@example.com", "ADMIN")).thenReturn(expected);
+        when(service.upload(request, "admin@example.com", "ADMIN", operationId)).thenReturn(expected);
 
-        assertEquals(expected, controller.upload(request, authentication));
-        verify(service).upload(request, "admin@example.com", "ADMIN");
+        assertEquals(expected, controller.upload(request, operationId, authentication));
+        verify(service).upload(request, "admin@example.com", "ADMIN", operationId);
     }
 
     @Test
@@ -54,10 +56,25 @@ class BillingUploadControllerTest {
         UploadRequest request = new UploadRequest(List.of(new UploadSelection("CSTRAB", "0101T01")));
         UploadResponse expected = new UploadResponse(UUID.randomUUID(), 0, 1, List.of(), List.of(), List.of());
         when(accessService.hasGroupAccess("user@example.com", "CSTRAB", "0101T01")).thenReturn(true);
-        when(service.upload(request, "user@example.com", "USER")).thenReturn(expected);
+        when(service.upload(request, "user@example.com", "USER", null)).thenReturn(expected);
 
-        assertEquals(expected, controller.upload(request, authentication));
-        verify(service).upload(request, "user@example.com", "USER");
+        assertEquals(expected, controller.upload(request, null, authentication));
+        verify(service).upload(request, "user@example.com", "USER", null);
+    }
+
+    @Test
+    void returnsProgressForAuthenticatedUploadOwner() {
+        UUID operationId = UUID.randomUUID();
+        Authentication authentication = authenticated("admin@example.com", "ROLE_ADMIN");
+        UploadProgressResponse expected = new UploadProgressResponse(
+                false,
+                new UploadProgressResponse.Stage("IN_PROGRESS", 1, 2),
+                new UploadProgressResponse.Stage("PENDING", 0, 2),
+                new UploadProgressResponse.Stage("PENDING", 0, 0));
+        when(service.getUploadProgress(operationId, "admin@example.com")).thenReturn(expected);
+
+        assertEquals(expected, controller.getUploadProgress(operationId, authentication));
+        verify(service).getUploadProgress(operationId, "admin@example.com");
     }
 
     @Test

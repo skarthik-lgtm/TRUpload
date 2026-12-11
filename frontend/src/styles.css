@@ -1372,6 +1372,33 @@ body { margin: 0; min-width: 320px; }
 .upload-stage.current span { color: #2176ed; }
 .upload-progress-message { display: flex; align-items: center; justify-content: center; gap: 1rem; margin-top: 4rem; color: #607898; font-size: 1rem; }
 .upload-progress-message svg { color: #2176ed; font-size: 2.2rem; }
+.upload-live-progress { width: min(100%, 560px); padding: 1.75rem; border-radius: 14px; }
+.upload-live-progress h2 { margin-bottom: 1.25rem; }
+.upload-progress-meter { display: flex; align-items: center; gap: .75rem; }
+.upload-progress-meter-track { flex: 1; height: .55rem; overflow: hidden; border-radius: 999px; background: #e6edf5; }
+.upload-progress-meter-track span { display: block; height: 100%; border-radius: inherit; background: #2176ed; transition: width 240ms ease; }
+.upload-progress-meter strong { min-width: 2.5rem; color: #536f90; font-size: .78rem; text-align: right; }
+.upload-progress-steps { display: grid; gap: .65rem; margin: 1.25rem 0 0; padding: 0; list-style: none; }
+.upload-progress-step { display: flex; align-items: center; gap: .8rem; min-height: 3.8rem; padding: .65rem .8rem; border: 1px solid #e4eaf2; border-radius: 9px; background: #fff; }
+.upload-progress-step-icon { display: grid; width: 2rem; height: 2rem; flex: 0 0 2rem; place-items: center; border-radius: 50%; color: #8a9bb0; background: #edf1f6; }
+.upload-progress-step-copy { display: grid; gap: .2rem; }
+.upload-progress-step-copy strong { color: #294b72; font-size: .88rem; }
+.upload-progress-step-copy small { color: #73869e; font-size: .75rem; }
+.upload-progress-step.status-in_progress { border-color: #b8d2f3; background: #f7faff; }
+.upload-progress-step.status-in_progress .upload-progress-step-icon { color: #fff; background: #2176ed; }
+.upload-progress-step.status-success .upload-progress-step-icon { color: #fff; background: #0eaa84; }
+.upload-progress-step.status-skipped .upload-progress-step-icon { color: #667b95; background: #e7edf4; }
+.upload-progress-step.status-failed, .upload-progress-step.status-partial { border-color: #f0caca; background: #fff9f9; }
+.upload-progress-step.status-failed .upload-progress-step-icon, .upload-progress-step.status-partial .upload-progress-step-icon { color: #fff; background: #bf4a4a; }
+.upload-progress-step.status-failed .upload-progress-step-copy small, .upload-progress-step.status-partial .upload-progress-step-copy small { color: #a53d3d; }
+.upload-progress-step.status-unknown { border-color: #f1dfad; background: #fffaf0; }
+.upload-progress-outcome { margin-top: 1.2rem; }
+.upload-progress-outcome > p { margin: 0; color: #607898; font-size: .86rem; line-height: 1.5; text-align: center; }
+.upload-progress-outcome .action-modal-footer { margin-top: 1rem; }
+@media (prefers-reduced-motion: reduce) {
+    .upload-progress-meter-track span { transition: none; }
+    .upload-progress-step .fa-spin { animation: none; }
+}
 .upload-success-backdrop { z-index: 45; background: rgba(15,39,71,.42); }
 .upload-success-modal { width: min(100%, 390px); padding: 2rem 1.5rem; border-radius: 14px; color: #15345f; background: #fff; box-shadow: 0 20px 60px rgba(15,39,71,.25); text-align: center; animation: confirmation-in 160ms ease-out; }
 .upload-success-icon { display: grid; width: 3.5rem; height: 3.5rem; margin: 0 auto; place-items: center; border-radius: 50%; color: #fff; background: #0fb495; font-size: 1.7rem; }

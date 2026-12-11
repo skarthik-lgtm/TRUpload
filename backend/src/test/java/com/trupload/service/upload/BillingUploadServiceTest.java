@@ -1,6 +1,7 @@
 package com.trupload.service.upload;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -23,6 +24,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.Instant;
 import java.util.List;
+import java.util.UUID;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -37,6 +39,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import com.trupload.api.upload.UploadRequest;
 import com.trupload.api.upload.UploadSelection;
+import com.trupload.api.upload.FailedUploadRecord;
 import com.trupload.api.database.DatabaseInstanceResponse;
 import com.trupload.api.database.OrderFacilityResponse;
 import com.trupload.api.database.RouteGroupResponse;
@@ -73,7 +76,7 @@ class BillingUploadServiceTest {
                                                 Instant.now()));
                 lenient().when(rtrGenerationService.generateMainframeRtrFile(
                                 anyList(), eq("WL"), eq("P")))
-                                .thenReturn("D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD");
+                                .thenReturn("D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD.rtr");
         }
 
         private RouteGroupResponse routeGroup(String routeGroupId) {
@@ -126,6 +129,31 @@ class BillingUploadServiceTest {
                 verify(jdbcTemplate, org.mockito.Mockito.never()).update(
                                 anyString(), ArgumentMatchers.<Object[]>any());
                 verifyNoInteractions(rtrGenerationService, databaseInstanceService);
+        }
+
+        @Test
+        void hidesLegacyTechnicalFtpDetailsFromFailedUploadHistory() throws Exception {
+                doAnswer(invocation -> {
+                        RowMapper<FailedUploadRecord> mapper = invocation.getArgument(1);
+                        java.sql.ResultSet row = org.mockito.Mockito.mock(java.sql.ResultSet.class);
+                        when(row.getString("DatabaseName")).thenReturn("CSTRAB");
+                        when(row.getString("RouteGroupId")).thenReturn("0101T01");
+                        when(row.getString("RouteId")).thenReturn("212345");
+                        when(row.getString("FailureReason")).thenReturn(
+                                        "Mainframe FTP transfer failed: Illegal characters in path.");
+                        return List.of(mapper.mapRow(row, 0));
+                }).when(jdbcTemplate).query(
+                                anyString(),
+                                ArgumentMatchers.<RowMapper<FailedUploadRecord>>any(),
+                                any(),
+                                any());
+
+                var records = service.findRecentFailures("user@example.com", false);
+
+                assertEquals(1, records.size());
+                assertEquals(
+                                "Mainframe file transfer failed. Please contact support.",
+                                records.get(0).failureReason());
         }
 
         @Test
@@ -331,7 +359,8 @@ class BillingUploadServiceTest {
 
                 assertTrue(response.results().stream()
                                 .allMatch(result -> result.reasons().stream()
-                                                .anyMatch(reason -> reason.contains("WinRM is unavailable"))));
+                                                .anyMatch(reason -> reason.contains("RTR file generation failed")
+                                                                && !reason.contains("WinRM is unavailable"))));
 
                 verify(rtrGenerationService).generate("CSTRAB", "0101T01", "admin@example.com");
 
@@ -383,7 +412,7 @@ class BillingUploadServiceTest {
                 assertEquals("0102T01wave", response.results().get(1).routeGroupId());
                 assertEquals(List.of(
                                 "D:\\RTE\\0102T01.rtr",
-                                "D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD"),
+                                "D:\\RTE\\P.CS.WH.WVTRKWL.UPLOAD.rtr"),
                                 response.generatedFiles());
 
                 verify(jdbcTemplate).update(contains("UPDATE [TRUpload].[dbo].[UploadBatch]"),
@@ -430,29 +459,42 @@ class BillingUploadServiceTest {
                                 anyList(), eq("WL"), eq("P")))
                                 .thenThrow(new IllegalStateException("FTP server returned 550."));
 
+                UUID operationId = UUID.randomUUID();
                 var response = service.upload(
                                 new UploadRequest(List.of(
                                                 new UploadSelection("CSTRAB", "0102T01"))),
                                 "admin@example.com",
-                                "ADMIN");
+                                "ADMIN",
+                                operationId);
 
                 assertEquals(0, response.generatedCount());
                 assertEquals(1, response.failedCount());
                 assertEquals("FAILED", response.results().get(0).status());
                 assertTrue(response.results().get(0).reasons().get(0)
                                 .contains("Mainframe FTP transfer failed"));
+                assertFalse(response.results().get(0).reasons().get(0)
+                                .contains("FTP server returned 550"));
                 assertEquals(List.of("D:\\RTE\\0102T01.rtr"), response.generatedFiles());
+
+                var progress = service.getUploadProgress(operationId, "admin@example.com");
+                assertTrue(progress.complete());
+                assertEquals("SUCCESS", progress.rtr().status());
+                assertEquals("SKIPPED", progress.rte().status());
+                assertEquals("FAILED", progress.mainframe().status());
 
                 verify(jdbcTemplate).update(
                                 contains("INSERT INTO [TRUpload].[dbo].[UploadFailedBilling]"),
                                 any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+                ArgumentCaptor<String> summaryMessage = ArgumentCaptor.forClass(String.class);
                 verify(jdbcTemplate).update(
                                 contains("SET Status = ?"),
                                 eq("Mainframe File Transfer Failed"),
                                 eq(1),
                                 eq(1),
-                                contains("FTP server returned 550."),
+                                summaryMessage.capture(),
                                 eq(203L));
+                assertFalse(summaryMessage.getValue().contains("FTP server returned 550"));
+                assertTrue(summaryMessage.getValue().contains("Contact support with upload reference"));
                 verify(jdbcTemplate, never()).update(
                                 contains("INSERT INTO [TRUpload].[dbo].[UploadedBilling]"),
                                 ArgumentMatchers.<Object[]>any());
@@ -504,7 +546,7 @@ class BillingUploadServiceTest {
 
                 assertEquals(databaseFailure, thrown);
                 verify(jdbcTemplate).update(contains("UPDATE [TRUpload].[dbo].[UploadGroupResult]"),
-                                contains("Unexpected upload processing error"), eq(301L));
+                                contains("Upload processing failed. Contact support"), eq(301L));
                 verify(jdbcTemplate).update(contains("UPDATE [TRUpload].[dbo].[UploadBatch]"),
                                 eq(0), eq(0), any());
                 verifyNoInteractions(rtrGenerationService);

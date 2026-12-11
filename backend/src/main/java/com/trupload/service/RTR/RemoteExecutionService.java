@@ -15,6 +15,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import com.trupload.config.RtrProperties;
@@ -22,6 +24,8 @@ import com.trupload.config.RteProperties;
 
 @Service
 public class RemoteExecutionService {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(RemoteExecutionService.class);
 
     // ============================================================
     // COMMON LOGGING CONSTANTS
@@ -231,7 +235,7 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
                 }
 
                 $file = Get-Item -LiteralPath $DestinationFilePath
-                $remoteDatasetName = $file.Name
+                $remoteDatasetName = [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
                 $ftpScriptPath = Join-Path $env:TEMP ('trupload_mainframe_rtr_' + [Guid]::NewGuid().ToString('N') + '.txt')
 
                 $ftpScriptLines = @(
@@ -239,7 +243,7 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
                     ('user ' + $MainframeFtpUsername + ' ' + $MainframeFtpPassword),
                     'binary',
                     ('quote site lrecl=' + $MainframeFtpLrecl + ' recfm=' + $MainframeFtpRecfm + ' blksize=' + $MainframeFtpBlockSize),
-                    ("put `"" + $DestinationFilePath + "`" '" + $remoteDatasetName + "'"),
+                    ("put " + $file.Name + " '" + $remoteDatasetName + "'"),
                     'bye'
                 )
 
@@ -254,9 +258,15 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
                         throw 'Windows FTP client was not found: ' + $ftpExecutable
                     }
 
-                    $ftpOutput = @(& $ftpExecutable -i -s:$ftpScriptPath 2>&1)
-                    $ftpExitCode = $LASTEXITCODE
-                    $ftpOutputText = (($ftpOutput | ForEach-Object { $_.ToString() }) -join "`n")
+                    Push-Location -LiteralPath $destinationDirectory
+                    try {
+                        $ftpOutput = @(& $ftpExecutable -i -s:$ftpScriptPath 2>&1)
+                        $ftpExitCode = $LASTEXITCODE
+                        $ftpOutputText = (($ftpOutput | ForEach-Object { $_.ToString() }) -join "`n")
+                    } finally {
+                        Pop-Location
+                    }
+
                     $transferSucceeded = $ftpOutputText -match '(?im)^226(?:\s|$)'
                     $transferFailed = $ftpOutputText -match '(?i)(530\s|not connected|login failed|access denied|no such file|failed|refused)'
 
@@ -785,34 +795,40 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
             java.util.List<String> sourceFilePaths,
             String destinationFilePath) {
 
-        if (properties.getMainframeFtpHost() == null
-                || properties.getMainframeFtpHost().isBlank()
-                || properties.getMainframeFtpUsername() == null
-                || properties.getMainframeFtpUsername().isBlank()
-                || properties.getMainframeFtpPassword() == null
-                || properties.getMainframeFtpPassword().isBlank()) {
-            throw new IllegalStateException(
-                    "Mainframe FTP host, username, and password must be configured.");
-        }
-
-        if (properties.getMainframeFtpLrecl() <= 0
-                || properties.getMainframeFtpBlockSize() <= 0
-                || properties.getMainframeFtpRecfm() == null
-                || properties.getMainframeFtpRecfm().isBlank()) {
-            throw new IllegalStateException(
-                    "Mainframe FTP dataset attributes are invalid.");
-        }
-
-        if (sourceFilePaths == null || sourceFilePaths.isEmpty()) {
-            throw new IllegalArgumentException(
-                    "At least one source RTR file path is required for Mainframe RTR generation.");
-        }
-
-        String joinedSourcePaths = String.join(";", sourceFilePaths);
-
+        LocalDateTime startedAt = LocalDateTime.now();
+        LocalDateTime executionStartedAt = null;
+        String commandOutput = "";
+        String status = "FAILED";
+        String failureDetail = null;
+        int processExitCode = -1;
         Process process = null;
 
         try {
+            if (properties.getMainframeFtpHost() == null
+                    || properties.getMainframeFtpHost().isBlank()
+                    || properties.getMainframeFtpUsername() == null
+                    || properties.getMainframeFtpUsername().isBlank()
+                    || properties.getMainframeFtpPassword() == null
+                    || properties.getMainframeFtpPassword().isBlank()) {
+                throw new IllegalStateException(
+                        "Mainframe FTP host, username, and password must be configured.");
+            }
+
+            if (properties.getMainframeFtpLrecl() <= 0
+                    || properties.getMainframeFtpBlockSize() <= 0
+                    || properties.getMainframeFtpRecfm() == null
+                    || properties.getMainframeFtpRecfm().isBlank()) {
+                throw new IllegalStateException(
+                        "Mainframe FTP dataset attributes are invalid.");
+            }
+
+            if (sourceFilePaths == null || sourceFilePaths.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "At least one source RTR file path is required for Mainframe RTR generation.");
+            }
+
+            String joinedSourcePaths = String.join(";", sourceFilePaths);
+
             ProcessBuilder processBuilder = new ProcessBuilder(
                     properties.getPowerShellExecutable(),
                     "-NoProfile",
@@ -852,6 +868,7 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
             environment.put("RTR_MAINFRAME_FTP_BLOCK_SIZE",
                     String.valueOf(properties.getMainframeFtpBlockSize()));
 
+            executionStartedAt = LocalDateTime.now();
             process = processBuilder.start();
 
             boolean completed = process.waitFor(
@@ -864,11 +881,11 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
                         "Mainframe RTR FTP transfer timed out.");
             }
 
-            String commandOutput = new String(
+            commandOutput = new String(
                     process.getInputStream().readAllBytes(),
                     StandardCharsets.UTF_8);
 
-            int processExitCode = process.exitValue();
+            processExitCode = process.exitValue();
 
             String copiedSource = markerValue(
                     commandOutput, "__RTR_COPY_SOURCE__=");
@@ -880,10 +897,13 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
                     commandOutput, "__RTR_FTP_SUCCESS__=");
             String ftpDataset = markerValue(
                     commandOutput, "__RTR_FTP_DATASET__=");
+            String localFileName = destinationFilePath.substring(
+                    Math.max(destinationFilePath.lastIndexOf('\\'),
+                            destinationFilePath.lastIndexOf('/')) + 1);
 
             if (processExitCode != 0) {
                 throw new RuntimeException(
-                        "Mainframe RTR failed. "
+                        "Mainframe RTR FTP transfer failed. "
                                 + usefulOutput(commandOutput, "", properties));
             }
 
@@ -905,16 +925,17 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
             if (!"true".equalsIgnoreCase(ftpSuccess)
                     || ftpDataset == null
                     || ftpDataset.isBlank()
-                    || !destinationFilePath.endsWith("\\"
-                            + ftpDataset)) {
+                    || !localFileName.equalsIgnoreCase(ftpDataset + ".rtr")) {
                 throw new RuntimeException(
                         "Mainframe RTR FTP transfer did not complete successfully. "
                                 + usefulOutput(commandOutput, "", properties));
             }
 
+            status = "SUCCESS";
             return destinationFilePath;
 
         } catch (InterruptedException e) {
+            failureDetail = e.toString();
             if (process != null) {
                 process.destroyForcibly();
             }
@@ -925,6 +946,7 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
                     "Mainframe RTR copy was interrupted.", e);
 
         } catch (Exception e) {
+            failureDetail = e.toString();
             if (process != null && process.isAlive()) {
                 process.destroyForcibly();
             }
@@ -935,6 +957,24 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
 
             throw new RuntimeException(
                     "Unable to Create the Mainframe file.", e);
+        } finally {
+            try {
+                writeMainframeTransferLog(
+                        properties,
+                        startedAt,
+                        executionStartedAt,
+                        sourceFilePaths,
+                        destinationFilePath,
+                        processExitCode,
+                        commandOutput,
+                        status,
+                        failureDetail);
+            } catch (IOException | RuntimeException logFailure) {
+                LOGGER.error(
+                        "Could not write the Mainframe FTP attempt log for {}.",
+                        destinationFilePath,
+                        logFailure);
+            }
         }
     }
 
@@ -1383,6 +1423,80 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
                 StandardOpenOption.WRITE);
     }
 
+    private void writeMainframeTransferLog(
+            RtrProperties properties,
+            LocalDateTime startedAt,
+            LocalDateTime executionStartedAt,
+            java.util.List<String> sourceFilePaths,
+            String destinationFilePath,
+            int processExitCode,
+            String commandOutput,
+            String status,
+            String failureDetail) throws IOException {
+
+        String fileName = destinationFilePath == null
+                ? "unknown"
+                : destinationFilePath.substring(
+                        Math.max(destinationFilePath.lastIndexOf('\\'),
+                                destinationFilePath.lastIndexOf('/')) + 1);
+        fileName = fileName.replaceAll("[^A-Za-z0-9._-]", "_");
+        String logFileName = "MAINFRAME_" + fileName + "_"
+                + startedAt.format(LOG_FILE_TIMESTAMP) + "_"
+                + UUID.randomUUID().toString().substring(0, 8) + ".log";
+        Path logDirectory = Path.of(properties.getLogDirectory());
+        Files.createDirectories(logDirectory);
+
+        String report = """
+                MAINFRAME FTP TRANSFER LOG
+
+                Started At        : %s
+                Application Host  : %s
+                Remote Server      : %s
+                FTP Host           : %s
+                FTP User           : %s
+
+                Source RTR Files   : %s
+                Local Upload File  : %s
+
+                Execution Started : %s
+                Exit Code          : %d
+                Final Status       : %s
+
+                PowerShell / FTP Output:
+                %s
+
+                Failure Detail:
+                %s
+                Completed At       : %s
+                """.formatted(
+                formatTimestamp(startedAt),
+                applicationHostName(),
+                singleLine(properties.getRemoteServer()),
+                singleLine(properties.getMainframeFtpHost()),
+                singleLine(properties.getMainframeFtpUsername()),
+                sourceFilePaths == null || sourceFilePaths.isEmpty()
+                        ? "N/A"
+                        : sourceFilePaths.stream().map(this::singleLine).collect(java.util.stream.Collectors.joining(", ")),
+                singleLine(destinationFilePath),
+                executionStartedAt == null ? "N/A" : formatTimestamp(executionStartedAt),
+                processExitCode,
+                status,
+                commandOutput == null || commandOutput.isBlank() ? "(no output)" : commandOutput,
+                failureDetail == null || failureDetail.isBlank() ? "None" : failureDetail,
+                formatTimestamp(LocalDateTime.now()));
+
+        report = redactSensitiveInformation(report, properties);
+        report = redactValue(report, properties.getMainframeFtpPassword());
+        report = redactValue(report, properties.getMainframeFtpUsername());
+
+        Files.writeString(
+                logDirectory.resolve(logFileName),
+                report,
+                StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE);
+    }
+
     // ============================================================
     // EXISTING RTR HELPER METHODS
     // ============================================================
@@ -1482,8 +1596,10 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
 
         redacted = redactValue(redacted, properties.getDatabasePassword());
         redacted = redactValue(redacted, properties.getRemotePassword());
+        redacted = redactValue(redacted, properties.getMainframeFtpPassword());
         redacted = redactValue(redacted, properties.getDatabaseUsername());
         redacted = redactValue(redacted, properties.getRemoteUsername());
+        redacted = redactValue(redacted, properties.getMainframeFtpUsername());
 
         return redacted
                 .replaceAll("(?i)(/PWD:)[^\\s\"']+", "$1[REDACTED]")
